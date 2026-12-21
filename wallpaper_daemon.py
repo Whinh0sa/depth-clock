@@ -358,6 +358,8 @@ def trigger_random_wallpaper():
                 screen_w,
                 screen_h
             )
+            if not config.get("auto_color", False):
+                opt.pop("color", None)
             config.update(opt)
             print("Auto-optimized layout:", opt)
         except Exception as opt_err:

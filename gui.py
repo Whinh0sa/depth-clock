@@ -205,7 +205,7 @@ class DepthClockGUI(ctk.CTk):
             self.enable_controls(True)
             
             if self.wallpaper_path and os.path.exists(self.wallpaper_path):
-                self.process_wallpaper(self.wallpaper_path)
+                self.process_wallpaper(self.wallpaper_path, auto_layout=False)
         except Exception as e:
             self.set_status(f"Error loading model: {e}")
             
@@ -224,6 +224,8 @@ class DepthClockGUI(ctk.CTk):
         self.auto_layout_btn.configure(state=val)
         self.rand_style_btn.configure(state=val)
         self.save_img_btn.configure(state=val)
+        has_valid_wp = bool(self.wallpaper_path and os.path.exists(self.wallpaper_path))
+        self.apply_btn.configure(state="normal" if (state and has_valid_wp) else "disabled")
         
     def is_startup_enabled(self):
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -295,16 +297,16 @@ class DepthClockGUI(ctk.CTk):
         self.wp_source_dropdown.pack(fill="x", padx=15, pady=2)
         
         # Tabview for styling properties
-        tabview = ctk.CTkTabview(left_panel)
-        tabview.pack(fill="both", expand=True, padx=10, pady=5)
+        self.tabview = ctk.CTkTabview(left_panel)
+        self.tabview.pack(fill="both", expand=True, padx=10, pady=5)
         
-        depth_tab = tabview.add("Depth")
-        clock_tab = tabview.add("Clock Style")
-        position_tab = tabview.add("Clock Pos")
-        self.gallery_tab = tabview.add("Gallery")
+        depth_tab = self.tabview.add("Depth")
+        clock_tab = self.tabview.add("Clock Style")
+        position_tab = self.tabview.add("Clock Pos")
+        self.gallery_tab = self.tabview.add("Gallery")
         
         # Configure Tabview callbacks to refresh gallery when opened
-        tabview.configure(command=self.on_tab_changed)
+        self.tabview.configure(command=self.on_tab_changed)
         
         # --- DEPTH TAB ---
         ctk.CTkLabel(depth_tab, text="Outline Cutout Mode", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(5, 2))
@@ -519,8 +521,8 @@ class DepthClockGUI(ctk.CTk):
         self.save_img_btn = ctk.CTkButton(action_btn_frame, text="Save Image", width=85, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.save_standalone_wallpaper, state="disabled")
         self.save_img_btn.pack(side="left", padx=(0, 6))
         
-        apply_btn = ctk.CTkButton(action_btn_frame, text="Apply Wallpaper", width=140, font=("Segoe UI", 13, "bold"), command=self.apply_to_desktop)
-        apply_btn.pack(side="right")
+        self.apply_btn = ctk.CTkButton(action_btn_frame, text="Apply Wallpaper", width=140, font=("Segoe UI", 13, "bold"), command=self.apply_to_desktop, state="disabled")
+        self.apply_btn.pack(side="right")
         
         self.info_lbl = ctk.CTkLabel(right_panel, text="Choose a wallpaper to generate the 3D effect preview.", font=("Segoe UI", 12), text_color="gray")
         self.info_lbl.pack(pady=(5, 0))
@@ -602,7 +604,7 @@ class DepthClockGUI(ctk.CTk):
             self.raw_depth_image = resize_to_fill(depth_raw, self.preview_canvas_w, self.preview_canvas_h)
             
             self.extracted_colors = get_dominant_colors(wp_path, num_colors=5)
-            self.on_processing_complete()
+            self.on_processing_complete(auto_layout=False)
         except Exception as e:
             self.set_status(f"Failed to load from gallery: {e}")
 
@@ -640,7 +642,7 @@ class DepthClockGUI(ctk.CTk):
             self.wallpaper_path = file_path
             self.config_data["wallpaper_path"] = file_path
             self.save_config()
-            self.process_wallpaper(file_path)
+            self.process_wallpaper(file_path, auto_layout=True)
             
     def fetch_random_wallpaper(self):
         source_selection = self.wp_source_dropdown.get()
@@ -663,7 +665,7 @@ class DepthClockGUI(ctk.CTk):
                 self.config_data["wallpaper_path"] = RANDOM_WP_PATH
                 self.save_config()
                 
-                self.process_wallpaper(RANDOM_WP_PATH)
+                self.process_wallpaper(RANDOM_WP_PATH, auto_layout=True)
             except Exception as e:
                 self.after(0, lambda: self.info_lbl.configure(text=f"Download Error: {e}"))
                 self.after(0, lambda: self.set_status("Failed to fetch wallpaper."))
@@ -671,7 +673,7 @@ class DepthClockGUI(ctk.CTk):
                 
         threading.Thread(run_fetch, daemon=True).start()
         
-    def apply_auto_layout(self):
+    def apply_auto_layout(self, manual=True):
         """
         AI Auto-Fit: analyzes wallpaper & depth map composition and automatically sets:
         - Optimal foreground threshold for clean edges and natural overlap
@@ -699,7 +701,13 @@ class DepthClockGUI(ctk.CTk):
             self.config_data["threshold"] = opt["threshold"]
             self.config_data["pos_x_ratio"] = opt["pos_x_ratio"]
             self.config_data["pos_y_ratio"] = opt["pos_y_ratio"]
-            self.config_data["color"] = opt["color"]
+            if manual:
+                self.config_data["color"] = opt["color"]
+            elif self.config_data.get("auto_color", False):
+                if getattr(self, "extracted_colors", None):
+                    self.config_data["color"] = self.extracted_colors[0]
+                else:
+                    self.config_data["color"] = opt["color"]
             self.config_data["font_size"] = opt["font_size"]
             self.config_data["blur_radius"] = opt["blur_radius"]
             self.config_data["transition_width"] = opt["transition_width"]
@@ -770,7 +778,7 @@ class DepthClockGUI(ctk.CTk):
         self.save_config()
         self.update_preview()
         
-    def process_wallpaper(self, img_path):
+    def process_wallpaper(self, img_path, auto_layout=False):
         cutout_mode = self.config_data.get("cutout_mode", "Gradient Depth (MiDaS)")
         self.set_status(f"Analyzing {cutout_mode}...")
         self.info_lbl.configure(text=f"Processing AI mask for {cutout_mode}...")
@@ -816,27 +824,36 @@ class DepthClockGUI(ctk.CTk):
                 
                 self.extracted_colors = get_dominant_colors(img_path, num_colors=5)
                 
-                self.after(0, self.on_processing_complete)
+                self.after(0, lambda al=auto_layout: self.on_processing_complete(auto_layout=al, refresh_gallery=True))
             except Exception as e:
-                self.after(0, lambda: self.info_lbl.configure(text=f"Error: {e}"))
+                err_msg = str(e)
+                self.after(0, lambda msg=err_msg: self.info_lbl.configure(text=f"Error: {msg}"))
                 self.after(0, lambda: self.set_status("Failed to generate cutout mask."))
                 self.after(0, lambda: self.enable_controls(True))
                 
         threading.Thread(target=run_inference, daemon=True).start()
         
-    def on_processing_complete(self):
+    def on_processing_complete(self, auto_layout=False, refresh_gallery=False):
         self.set_status("Ready.")
         self.enable_controls(True)
-        self.info_lbl.configure(text="AI applied optimal depth overlap & contrast. Click Apply to save.")
         
-        # Automatically run AI Auto-Fit for instant, seamless depth effect
-        try:
-            self.apply_auto_layout()
-        except Exception as e:
-            print("Auto layout on complete notice:", e)
+        if auto_layout:
+            self.info_lbl.configure(text="AI applied optimal depth overlap & contrast. Click Apply to save.")
+            # Automatically run AI Auto-Fit for instant, seamless depth effect
+            try:
+                self.apply_auto_layout(manual=False)
+            except Exception as e:
+                print("Auto layout on complete notice:", e)
+        else:
+            self.info_lbl.configure(text="Depth mask ready. Click Apply Wallpaper to update desktop.")
+            if self.config_data.get("auto_color", False) and getattr(self, "extracted_colors", None):
+                self.config_data["color"] = self.extracted_colors[0]
+                self.save_config()
             
         self.update_suggested_colors()
         self.update_preview()
+        if refresh_gallery and hasattr(self, 'tabview') and self.tabview.get() == "Gallery":
+            self.load_gallery_thumbnails()
         
     def update_suggested_colors(self):
         for btn in self.suggested_buttons:
@@ -1008,7 +1025,7 @@ class DepthClockGUI(ctk.CTk):
         self.config_data["cutout_mode"] = value
         self.save_config()
         if self.wallpaper_path and os.path.exists(self.wallpaper_path):
-            self.process_wallpaper(self.wallpaper_path)
+            self.process_wallpaper(self.wallpaper_path, auto_layout=False)
         
     def on_pos_x_changed(self, value):
         self.config_data["pos_x_ratio"] = float(value)
@@ -1149,6 +1166,9 @@ class DepthClockGUI(ctk.CTk):
             
             self.update_suggested_colors()
             self.update_preview()
+            self.enable_controls(True)
+            if hasattr(self, 'tabview') and self.tabview.get() == "Gallery":
+                self.load_gallery_thumbnails()
             self.set_status("Package imported successfully!")
         except Exception as e:
             self.set_status(f"Import failed: {e}")
@@ -1171,14 +1191,14 @@ class DepthClockGUI(ctk.CTk):
             
             threshold = int(self.threshold_slider.get())
             blur_radius = int(self.blur_slider.get())
-            transition_width = int(self.transition_slider.get())
+            transition_width = max(1, int(self.transition_slider.get()))
             depth_map_path = self.config_data.get("depth_map_path", "")
             
             wp_raw = Image.open(self.wallpaper_path).convert("RGBA")
             wp_img = resize_to_fill(wp_raw, self.screen_w, self.screen_h)
             
             # COMPOSITING WITHOUT THE CLOCK AND DATE TEXT LAYERS
-            if os.path.exists(depth_map_path):
+            if depth_map_path and os.path.exists(depth_map_path):
                 depth_raw = Image.open(depth_map_path).convert("L")
                 depth_img = resize_to_fill(depth_raw, self.screen_w, self.screen_h)
                 
@@ -1193,20 +1213,26 @@ class DepthClockGUI(ctk.CTk):
                     mask = mask.filter(ImageFilter.GaussianBlur(blur_radius))
                     
                 final_image = wp_img.copy()
-                final_image.paste(wp_img, (0, 0), mask)
+                final_image.putalpha(mask)
             else:
                 final_image = wp_img
                 
             if file_path.lower().endswith(".jpg") or file_path.lower().endswith(".jpeg"):
                 final_image.convert("RGB").save(file_path, "JPEG", quality=95)
             else:
-                final_image.convert("RGB").save(file_path, "PNG")
+                final_image.convert("RGBA").save(file_path, "PNG")
                 
             self.set_status("Wallpaper image saved successfully!")
         except Exception as e:
             self.set_status(f"Save failed: {e}")
             
     def apply_to_desktop(self):
+        if not self.wallpaper_path or not os.path.exists(self.wallpaper_path):
+            self.set_status("Error: Please choose a valid wallpaper before applying.")
+            if hasattr(self, "apply_btn"):
+                self.apply_btn.configure(state="disabled")
+            return
+
         self.save_config()
         self.set_status("Applying settings to desktop wallpaper...")
         

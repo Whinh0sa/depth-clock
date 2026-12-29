@@ -3,6 +3,7 @@ import sys
 import time
 import json
 import ctypes
+import tempfile
 import numpy as np
 import threading
 import random
@@ -28,6 +29,27 @@ TEMP_WALLPAPER_PATH = os.path.join(APP_DIR, "depth_wallpaper.png")
 RANDOM_WP_PATH = os.path.join(APP_DIR, "random_wallpaper.jpg")
 GALLERY_DIR = os.path.join(APP_DIR, "gallery")
 GALLERY_DEPTH_DIR = os.path.join(APP_DIR, "gallery_depth")
+WALLPAPER_DOWNLOAD_TIMEOUT = 20
+
+
+def save_config_atomic(config, config_path=None):
+    target_path = config_path or CONFIG_PATH
+    target_dir = os.path.dirname(target_path) or APP_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix="config.", suffix=".tmp", dir=target_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=4)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 INTERVAL_SECONDS = {
     "15 Minutes": 15 * 60,
@@ -294,8 +316,7 @@ def trigger_random_wallpaper():
                 print(f"Rotating from gallery: {selected[0]}")
                 config["wallpaper_path"] = selected[0]
                 config["depth_map_path"] = selected[1]
-                with open(CONFIG_PATH, "w") as f:
-                    json.dump(config, f, indent=4)
+                save_config_atomic(config)
                 render_and_apply()
                 return
 
@@ -309,12 +330,32 @@ def trigger_random_wallpaper():
         req = urllib.request.Request(url, headers=headers)
 
         os.makedirs(APP_DIR, exist_ok=True)
-        with urllib.request.urlopen(req) as response:
-            with open(RANDOM_WP_PATH, 'wb') as out_file:
-                out_file.write(response.read())
+        tmp_wp_path = None
+        try:
+            fd, tmp_wp_path = tempfile.mkstemp(prefix="random_wallpaper.", suffix=".tmp", dir=APP_DIR)
+            with os.fdopen(fd, 'wb') as out_file:
+                with urllib.request.urlopen(req, timeout=WALLPAPER_DOWNLOAD_TIMEOUT) as response:
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        out_file.write(chunk)
+                out_file.flush()
+                os.fsync(out_file.fileno())
+            os.replace(tmp_wp_path, RANDOM_WP_PATH)
+            tmp_wp_path = None
+        finally:
+            if tmp_wp_path and os.path.exists(tmp_wp_path):
+                try:
+                    os.remove(tmp_wp_path)
+                except OSError:
+                    pass
 
         # Generate depth/cutout map
-        from depth_engine import DepthEngine
+        from depth_engine import DepthEngine, MODEL_PATH, download_model
+        if not os.path.exists(MODEL_PATH):
+            if not download_model():
+                raise RuntimeError("Failed to download depth model.")
         engine = DepthEngine()
 
         if "Salient Subject" in cutout_mode:
@@ -322,7 +363,8 @@ def trigger_random_wallpaper():
             u2net_path = os.path.join(APP_DIR, "u2net.onnx" if model_type == "u2net" else "u2netp.onnx")
             if not os.path.exists(u2net_path):
                 from depth_engine import download_u2net
-                download_u2net(model_type)
+                if not download_u2net(model_type):
+                    raise RuntimeError(f"Failed to download U-2-Net {model_type} model.")
             depth = engine.compute_subject_mask(RANDOM_WP_PATH, model_type)
         else:
             depth = engine.compute_depth(RANDOM_WP_PATH)
@@ -363,8 +405,7 @@ def trigger_random_wallpaper():
         except Exception as opt_err:
             print("Auto-optimization warning:", opt_err)
 
-        with open(CONFIG_PATH, "w") as f:
-            json.dump(config, f, indent=4)
+        save_config_atomic(config)
 
         print("Random wallpaper processed and saved.")
         render_and_apply()

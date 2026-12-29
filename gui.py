@@ -122,7 +122,8 @@ class DepthClockGUI(ctk.CTk):
         
         self.title("Windows Depth Clock - Settings")
         self.geometry("1120x720")
-        self.resizable(False, False)
+        self.minsize(960, 640)
+        self.resizable(True, True)
         
         # Ensure gallery subfolders exist
         os.makedirs(GALLERY_DIR, exist_ok=True)
@@ -131,8 +132,11 @@ class DepthClockGUI(ctk.CTk):
         # Initialize default values
         self.wallpaper_path = ""
         self.depth_map = None
+        self.source_wp_image = None
+        self.source_depth_image = None
         self.raw_wp_image = None
         self.raw_depth_image = None
+        self._resize_after_id = None
         self.engine = None
         self.renderer_process = None
         self.suggested_buttons = []
@@ -143,9 +147,8 @@ class DepthClockGUI(ctk.CTk):
         self.screen_h = win32api.GetSystemMetrics(1)
         
         # Calculate preview canvas dimensions to exactly match screen aspect ratio
-        screen_aspect = self.screen_w / self.screen_h
-        self.preview_canvas_w = 620
-        self.preview_canvas_h = int(self.preview_canvas_w / screen_aspect)
+        self.screen_aspect = self.screen_w / max(1, self.screen_h)
+        self.preview_canvas_w, self.preview_canvas_h = self._compute_preview_dimensions(620, 440)
         
         self.config_data = {
             "wallpaper_path": "",
@@ -264,10 +267,72 @@ class DepthClockGUI(ctk.CTk):
         except Exception as e:
             print("Failed to update startup configuration registry:", e)
         
+    def _compute_preview_dimensions(self, avail_w, avail_h):
+        avail_w = max(1, int(avail_w))
+        avail_h = max(1, int(avail_h))
+        if avail_w / avail_h > self.screen_aspect:
+            h = avail_h
+            w = min(avail_w, max(1, int(round(h * self.screen_aspect))))
+        else:
+            w = avail_w
+            h = min(avail_h, max(1, int(round(w / self.screen_aspect))))
+        return w, h
+
+    def _rescale_preview_images(self):
+        if self.source_wp_image is None or self.source_depth_image is None:
+            return
+        self.raw_wp_image = resize_to_fill(self.source_wp_image, self.preview_canvas_w, self.preview_canvas_h)
+        self.raw_depth_image = resize_to_fill(self.source_depth_image, self.preview_canvas_w, self.preview_canvas_h)
+
+    def on_preview_container_configure(self, event):
+        if event.width <= 1 or event.height <= 1:
+            return
+        wrap_w = max(320, event.width)
+        if hasattr(self, "drag_hint"):
+            self.drag_hint.configure(wraplength=wrap_w)
+        if hasattr(self, "alignment_note"):
+            self.alignment_note.configure(wraplength=wrap_w)
+        target_w, target_h = self._compute_preview_dimensions(event.width, event.height)
+        if target_w == self.preview_canvas_w and target_h == self.preview_canvas_h:
+            return
+        if self._resize_after_id is not None:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        self._resize_after_id = self.after(
+            100,
+            lambda w=target_w, h=target_h: self._apply_preview_resize(w, h)
+        )
+
+    def _apply_preview_resize(self, target_w, target_h):
+        self._resize_after_id = None
+        if target_w <= 1 or target_h <= 1:
+            return
+        if target_w == self.preview_canvas_w and target_h == self.preview_canvas_h:
+            return
+        self.preview_canvas_w = target_w
+        self.preview_canvas_h = target_h
+        self.preview_canvas.configure(width=target_w, height=target_h)
+        if self.source_wp_image is not None and self.source_depth_image is not None:
+            self._rescale_preview_images()
+            self.update_preview()
+
+    def update_rotation_controls_state(self):
+        auto_enabled = bool(self.config_data.get("auto_change_enabled", False))
+        rotation_state = "normal" if auto_enabled else "disabled"
+        self.interval_dropdown.configure(state=rotation_state)
+        self.change_mode_dropdown.configure(state=rotation_state)
+
+        change_mode = self.config_data.get("change_mode", "Online Curated")
+        online_source_enabled = auto_enabled and (change_mode == "Online Curated")
+        self.wp_source_dropdown.configure(state="normal" if online_source_enabled else "disabled")
+
     def create_widgets(self):
         # Left Panel (Controls)
-        left_panel = ctk.CTkScrollableFrame(self, width=420)
-        left_panel.pack(side="left", fill="y", padx=15, pady=15)
+        self.left_panel = ctk.CTkScrollableFrame(self, width=420)
+        self.left_panel.pack(side="left", fill="y", padx=15, pady=15)
+        left_panel = self.left_panel
         
         title_label = ctk.CTkLabel(left_panel, text="Depth Clock", font=("Segoe UI", 24, "bold"))
         title_label.pack(anchor="w", padx=15, pady=(15, 5))
@@ -285,26 +350,18 @@ class DepthClockGUI(ctk.CTk):
         self.rand_wp_btn = ctk.CTkButton(wp_btn_frame, text="Random Wallpaper", width=180, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.fetch_random_wallpaper, state="disabled")
         self.rand_wp_btn.pack(side="right")
         
-        # Wallpaper Source Selector
-        ctk.CTkLabel(left_panel, text="Wallpaper Source", font=("Segoe UI", 12)).pack(anchor="w", padx=15, pady=(5, 2))
-        self.wp_source_dropdown = ctk.CTkComboBox(left_panel, width=380, values=WALLPAPER_SOURCE_OPTIONS, command=self.on_wp_source_changed)
-        saved_source = self.config_data.get("random_wp_source", "Picsum Photos (Random)")
-        if saved_source not in WALLPAPER_SOURCE_OPTIONS:
-            saved_source = "Picsum Photos (Random)"
-        self.wp_source_dropdown.set(saved_source)
-        self.wp_source_dropdown.pack(fill="x", padx=15, pady=2)
+        # Tabview for styling and system properties
+        self.tabview = ctk.CTkTabview(left_panel)
+        self.tabview.pack(fill="both", expand=True, padx=10, pady=8)
         
-        # Tabview for styling properties
-        tabview = ctk.CTkTabview(left_panel)
-        tabview.pack(fill="both", expand=True, padx=10, pady=5)
-        
-        depth_tab = tabview.add("Depth")
-        clock_tab = tabview.add("Clock Style")
-        position_tab = tabview.add("Clock Pos")
-        self.gallery_tab = tabview.add("Gallery")
+        depth_tab = self.tabview.add("Depth")
+        clock_tab = self.tabview.add("Clock Style")
+        position_tab = self.tabview.add("Clock Pos")
+        self.gallery_tab = self.tabview.add("Gallery")
+        system_tab = self.tabview.add("System")
         
         # Configure Tabview callbacks to refresh gallery when opened
-        tabview.configure(command=self.on_tab_changed)
+        self.tabview.configure(command=self.on_tab_changed)
         
         # --- DEPTH TAB ---
         ctk.CTkLabel(depth_tab, text="Outline Cutout Mode", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(5, 2))
@@ -379,6 +436,29 @@ class DepthClockGUI(ctk.CTk):
         self.suggested_label.pack(anchor="w", pady=(5, 2))
         self.suggested_color_frame = ctk.CTkFrame(clock_tab, fg_color="transparent")
         self.suggested_color_frame.pack(fill="x", pady=2)
+
+        ctk.CTkLabel(clock_tab, text="Display Options", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(12, 4))
+
+        self.format_switch = ctk.CTkSwitch(clock_tab, text="24-Hour Format", command=self.on_format_changed)
+        if self.config_data["format_24h"]:
+            self.format_switch.select()
+        else:
+            self.format_switch.deselect()
+        self.format_switch.pack(anchor="w", pady=4)
+
+        self.date_switch = ctk.CTkSwitch(clock_tab, text="Show Date", command=self.on_date_changed)
+        if self.config_data.get("show_date", True):
+            self.date_switch.select()
+        else:
+            self.date_switch.deselect()
+        self.date_switch.pack(anchor="w", pady=4)
+
+        self.auto_color_switch = ctk.CTkSwitch(clock_tab, text="Auto Color Matching", command=self.on_auto_color_changed)
+        if self.config_data.get("auto_color", False):
+            self.auto_color_switch.select()
+        else:
+            self.auto_color_switch.deselect()
+        self.auto_color_switch.pack(anchor="w", pady=4)
         
         # --- CLOCK POS TAB ---
         ctk.CTkLabel(position_tab, text="Horizontal Position (X)", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 5))
@@ -404,130 +484,128 @@ class DepthClockGUI(ctk.CTk):
         # Sub-container frame inside the scrollable left panel gallery tab
         self.gallery_grid_frame = ctk.CTkFrame(self.gallery_tab, fg_color="transparent")
         self.gallery_grid_frame.pack(fill="both", expand=True, pady=5)
-        
-        # Right Panel (Preview & Action Hub)
-        right_panel = ctk.CTkFrame(self)
-        right_panel.pack(side="right", fill="both", expand=True, padx=15, pady=15)
-        
-        preview_title = ctk.CTkLabel(right_panel, text="3D Depth Preview", font=("Segoe UI", 16, "bold"))
-        preview_title.pack(anchor="w", padx=15, pady=(15, 5))
-        
-        # Drag to position instruction
-        drag_hint = ctk.CTkLabel(right_panel, text="💡 Tip: Click and drag anywhere on the screen below to position the clock!", font=("Segoe UI", 12, "italic"), text_color="#3498db")
-        drag_hint.pack(anchor="w", padx=15, pady=(0, 5))
-        
-        # Interactive Tkinter Canvas
-        self.preview_canvas = tk.Canvas(
-            right_panel, 
-            width=self.preview_canvas_w, 
-            height=self.preview_canvas_h, 
-            bg="black", 
-            bd=0, 
-            highlightthickness=0
-        )
-        self.preview_canvas.pack(padx=15, pady=5)
-        
-        self.preview_canvas.bind("<Button-1>", self.on_canvas_click)
-        self.preview_canvas.bind("<B1-Motion>", self.on_canvas_drag)
-        
-        # System & Time Options Grid (below canvas)
-        sys_options_frame = ctk.CTkFrame(right_panel, fg_color="transparent")
-        sys_options_frame.pack(fill="x", padx=15, pady=5)
-        
-        self.format_switch = ctk.CTkSwitch(sys_options_frame, text="24-Hour Format", command=self.on_format_changed)
-        if self.config_data["format_24h"]:
-            self.format_switch.select()
-        else:
-            self.format_switch.deselect()
-        self.format_switch.grid(row=0, column=0, sticky="w", padx=10, pady=4)
-        
-        self.date_switch = ctk.CTkSwitch(sys_options_frame, text="Show Date", command=self.on_date_changed)
-        if self.config_data.get("show_date", True):
-            self.date_switch.select()
-        else:
-            self.date_switch.deselect()
-        self.date_switch.grid(row=0, column=1, sticky="w", padx=10, pady=4)
-        
-        self.auto_color_switch = ctk.CTkSwitch(sys_options_frame, text="Auto Color Matching", command=self.on_auto_color_changed)
-        if self.config_data.get("auto_color", False):
-            self.auto_color_switch.select()
-        else:
-            self.auto_color_switch.deselect()
-        self.auto_color_switch.grid(row=0, column=2, sticky="w", padx=10, pady=4)
-        
-        self.sync_lockscreen_switch = ctk.CTkSwitch(sys_options_frame, text="Sync to Lockscreen", command=self.on_sync_lockscreen_changed)
+
+        # --- SYSTEM TAB ---
+        ctk.CTkLabel(system_tab, text="System Integration", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(5, 4))
+
+        self.sync_lockscreen_switch = ctk.CTkSwitch(system_tab, text="Sync to Lockscreen", command=self.on_sync_lockscreen_changed)
         if self.config_data.get("sync_lockscreen", False):
             self.sync_lockscreen_switch.select()
         else:
             self.sync_lockscreen_switch.deselect()
-        self.sync_lockscreen_switch.grid(row=1, column=0, sticky="w", padx=10, pady=4)
-        
-        self.startup_switch = ctk.CTkSwitch(sys_options_frame, text="Run on Windows Startup", command=self.on_startup_changed)
+        self.sync_lockscreen_switch.pack(anchor="w", pady=4)
+
+        self.startup_switch = ctk.CTkSwitch(system_tab, text="Run on Windows Startup", command=self.on_startup_changed)
         if self.is_startup_enabled():
             self.startup_switch.select()
         else:
             self.startup_switch.deselect()
-        self.startup_switch.grid(row=1, column=1, sticky="w", padx=10, pady=4)
-        
-        self.auto_change_switch = ctk.CTkSwitch(sys_options_frame, text="Auto-Change Wallpaper", command=self.on_auto_change_toggled)
+        self.startup_switch.pack(anchor="w", pady=4)
+
+        ctk.CTkLabel(system_tab, text="Wallpaper Rotation", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(14, 4))
+
+        self.auto_change_switch = ctk.CTkSwitch(system_tab, text="Auto-Change Wallpaper", command=self.on_auto_change_toggled)
         if self.config_data.get("auto_change_enabled", False):
             self.auto_change_switch.select()
         else:
             self.auto_change_switch.deselect()
-        self.auto_change_switch.grid(row=1, column=2, sticky="w", padx=10, pady=4)
+        self.auto_change_switch.pack(anchor="w", pady=4)
 
-        # Row 2: Interval and Mode
-        auto_opts_frame = ctk.CTkFrame(sys_options_frame, fg_color="transparent")
-        auto_opts_frame.grid(row=2, column=0, columnspan=3, sticky="we", padx=10, pady=(4, 2))
-        
-        ctk.CTkLabel(auto_opts_frame, text="Rotate Every:", font=("Segoe UI", 12)).pack(side="left", padx=(0, 6))
+        ctk.CTkLabel(system_tab, text="Rotate Every", font=("Segoe UI", 12)).pack(anchor="w", pady=(6, 2))
         self.interval_dropdown = ctk.CTkComboBox(
-            auto_opts_frame,
-            width=130,
+            system_tab,
             values=["15 Minutes", "30 Minutes", "1 Hour", "3 Hours", "6 Hours", "12 Hours", "Daily"],
             command=self.on_interval_changed
         )
         self.interval_dropdown.set(self.config_data.get("auto_change_interval", "1 Hour"))
-        self.interval_dropdown.pack(side="left", padx=(0, 16))
-        
-        ctk.CTkLabel(auto_opts_frame, text="Rotate Source:", font=("Segoe UI", 12)).pack(side="left", padx=(0, 6))
+        self.interval_dropdown.pack(fill="x", pady=2)
+
+        ctk.CTkLabel(system_tab, text="Rotate Source", font=("Segoe UI", 12)).pack(anchor="w", pady=(6, 2))
         self.change_mode_dropdown = ctk.CTkComboBox(
-            auto_opts_frame,
-            width=170,
+            system_tab,
             values=["Online Curated", "Local Gallery History"],
             command=self.on_change_mode_changed
         )
         self.change_mode_dropdown.set(self.config_data.get("change_mode", "Online Curated"))
-        self.change_mode_dropdown.pack(side="left")
+        self.change_mode_dropdown.pack(fill="x", pady=2)
+
+        ctk.CTkLabel(system_tab, text="Wallpaper Source", font=("Segoe UI", 12)).pack(anchor="w", pady=(6, 2))
+        self.wp_source_dropdown = ctk.CTkComboBox(
+            system_tab,
+            values=WALLPAPER_SOURCE_OPTIONS,
+            command=self.on_wp_source_changed
+        )
+        saved_source = self.config_data.get("random_wp_source", "Picsum Photos (Random)")
+        if saved_source not in WALLPAPER_SOURCE_OPTIONS:
+            saved_source = "Picsum Photos (Random)"
+        self.wp_source_dropdown.set(saved_source)
+        self.wp_source_dropdown.pack(fill="x", pady=2)
+
+        self.update_rotation_controls_state()
+
+        ctk.CTkLabel(system_tab, text="Packages & Export", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(14, 6))
+        pkg_btn_frame = ctk.CTkFrame(system_tab, fg_color="transparent")
+        pkg_btn_frame.pack(fill="x", pady=2)
+
+        self.import_pkg_btn = ctk.CTkButton(pkg_btn_frame, text="Import", width=95, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.import_depthpkg, state="disabled")
+        self.import_pkg_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
+
+        self.export_pkg_btn = ctk.CTkButton(pkg_btn_frame, text="Export", width=95, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.export_depthpkg, state="disabled")
+        self.export_pkg_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
+
+        self.save_img_btn = ctk.CTkButton(pkg_btn_frame, text="Save Image", width=95, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.save_standalone_wallpaper, state="disabled")
+        self.save_img_btn.pack(side="left", expand=True, fill="x")
+
+        # Right Panel (Dedicated Preview & Action Workspace)
+        self.right_panel = ctk.CTkFrame(self)
+        self.right_panel.pack(side="right", fill="both", expand=True, padx=15, pady=15)
+        right_panel = self.right_panel
         
-        # Action Buttons frame placed right below the System Options
-        action_btn_frame = ctk.CTkFrame(right_panel, fg_color="transparent")
-        action_btn_frame.pack(fill="x", padx=15, pady=10)
+        preview_title = ctk.CTkLabel(right_panel, text="3D Depth Preview", font=("Segoe UI", 16, "bold"))
+        preview_title.pack(side="top", anchor="w", padx=15, pady=(15, 5))
         
-        self.import_pkg_btn = ctk.CTkButton(action_btn_frame, text="Import", width=90, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.import_depthpkg, state="disabled")
-        self.import_pkg_btn.pack(side="left", padx=(0, 6))
-        
-        self.export_pkg_btn = ctk.CTkButton(action_btn_frame, text="Export", width=90, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.export_depthpkg, state="disabled")
-        self.export_pkg_btn.pack(side="left", padx=(0, 6))
-        
-        self.auto_layout_btn = ctk.CTkButton(action_btn_frame, text="✨ Auto-Fit (AI)", width=105, fg_color="#1f538d", hover_color="#14375e", text_color="white", font=("Segoe UI", 12, "bold"), command=self.apply_auto_layout, state="disabled")
-        self.auto_layout_btn.pack(side="left", padx=(0, 6))
-        
-        self.rand_style_btn = ctk.CTkButton(action_btn_frame, text="Random Style", width=95, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.randomize_styles, state="disabled")
-        self.rand_style_btn.pack(side="left", padx=(0, 6))
-        
-        self.save_img_btn = ctk.CTkButton(action_btn_frame, text="Save Image", width=85, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.save_standalone_wallpaper, state="disabled")
-        self.save_img_btn.pack(side="left", padx=(0, 6))
-        
-        apply_btn = ctk.CTkButton(action_btn_frame, text="Apply Wallpaper", width=140, font=("Segoe UI", 13, "bold"), command=self.apply_to_desktop)
-        apply_btn.pack(side="right")
-        
+        # Drag to position instruction
+        self.drag_hint = ctk.CTkLabel(right_panel, text="💡 Tip: Click and drag anywhere on the screen below to position the clock!", font=("Segoe UI", 12, "italic"), text_color="#3498db", justify="left")
+        self.drag_hint.pack(side="top", anchor="w", padx=15, pady=(0, 5))
+
+        # Pack bottom elements first so they never clip when the window is resized
+        self.alignment_note = ctk.CTkLabel(right_panel, text="* Actual desktop alignment matches preview exactly via screen aspect ratios.", font=("Segoe UI", 11, "italic"), text_color="gray", justify="center")
+        self.alignment_note.pack(side="bottom", padx=15, pady=(0, 10))
+
         self.info_lbl = ctk.CTkLabel(right_panel, text="Choose a wallpaper to generate the 3D effect preview.", font=("Segoe UI", 12), text_color="gray")
-        self.info_lbl.pack(pady=(5, 0))
-        
-        # Warning alignment tip
-        alignment_note = ctk.CTkLabel(right_panel, text="* Actual desktop alignment matches preview exactly via screen aspect ratios.", font=("Segoe UI", 11, "italic"), text_color="gray")
-        alignment_note.pack(pady=(0, 5))
+        self.info_lbl.pack(side="bottom", pady=(4, 2))
+
+        # Primary Action Buttons bar
+        self.action_btn_frame = ctk.CTkFrame(right_panel, fg_color="transparent")
+        self.action_btn_frame.pack(side="bottom", fill="x", padx=15, pady=(8, 4))
+
+        self.auto_layout_btn = ctk.CTkButton(self.action_btn_frame, text="✨ Auto-Fit (AI)", width=125, fg_color="#1f538d", hover_color="#14375e", text_color="white", font=("Segoe UI", 12, "bold"), command=self.apply_auto_layout, state="disabled")
+        self.auto_layout_btn.pack(side="left", padx=(0, 8))
+
+        self.rand_style_btn = ctk.CTkButton(self.action_btn_frame, text="Random Style", width=115, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.randomize_styles, state="disabled")
+        self.rand_style_btn.pack(side="left", padx=(0, 8))
+
+        self.apply_btn = ctk.CTkButton(self.action_btn_frame, text="Apply Wallpaper", width=145, font=("Segoe UI", 13, "bold"), command=self.apply_to_desktop)
+        self.apply_btn.pack(side="right")
+
+        # Expanding preview canvas container
+        self.preview_container = ctk.CTkFrame(right_panel, fg_color="transparent")
+        self.preview_container.pack(side="top", fill="both", expand=True, padx=15, pady=8)
+
+        # Interactive Tkinter Canvas centered inside preview_container
+        self.preview_canvas = tk.Canvas(
+            self.preview_container,
+            width=self.preview_canvas_w,
+            height=self.preview_canvas_h,
+            bg="black",
+            bd=0,
+            highlightthickness=0
+        )
+        self.preview_canvas.place(relx=0.5, rely=0.5, anchor="center")
+
+        self.preview_canvas.bind("<Button-1>", self.on_canvas_click)
+        self.preview_canvas.bind("<B1-Motion>", self.on_canvas_drag)
+        self.preview_container.bind("<Configure>", self.on_preview_container_configure)
         
     def on_tab_changed(self, tab_name=None):
         if tab_name == "Gallery" or (hasattr(self, 'tabview') and self.tabview.get() == "Gallery"):
@@ -595,11 +673,9 @@ class DepthClockGUI(ctk.CTk):
         self.save_config()
         
         try:
-            wp_raw = Image.open(wp_path).convert("RGBA")
-            depth_raw = Image.open(depth_path).convert("L")
-            
-            self.raw_wp_image = resize_to_fill(wp_raw, self.preview_canvas_w, self.preview_canvas_h)
-            self.raw_depth_image = resize_to_fill(depth_raw, self.preview_canvas_w, self.preview_canvas_h)
+            self.source_wp_image = Image.open(wp_path).convert("RGBA")
+            self.source_depth_image = Image.open(depth_path).convert("L")
+            self._rescale_preview_images()
             
             self.extracted_colors = get_dominant_colors(wp_path, num_colors=5)
             self.on_processing_complete()
@@ -808,11 +884,9 @@ class DepthClockGUI(ctk.CTk):
                 if not os.path.exists(cached_depth):
                     shutil.copy(full_depth_path, cached_depth)
                 
-                wp_raw = Image.open(img_path).convert("RGBA")
-                mask_raw = Image.fromarray(mask_data).convert("L")
-                
-                self.raw_wp_image = resize_to_fill(wp_raw, self.preview_canvas_w, self.preview_canvas_h)
-                self.raw_depth_image = resize_to_fill(mask_raw, self.preview_canvas_w, self.preview_canvas_h)
+                self.source_wp_image = Image.open(img_path).convert("RGBA")
+                self.source_depth_image = Image.fromarray(mask_data).convert("L")
+                self._rescale_preview_images()
                 
                 self.extracted_colors = get_dominant_colors(img_path, num_colors=5)
                 
@@ -835,6 +909,16 @@ class DepthClockGUI(ctk.CTk):
         except Exception as e:
             print("Auto layout on complete notice:", e)
             
+        if (
+            self.source_wp_image is not None
+            and self.source_depth_image is not None
+            and (
+                self.raw_wp_image is None
+                or self.raw_wp_image.size != (self.preview_canvas_w, self.preview_canvas_h)
+            )
+        ):
+            self._rescale_preview_images()
+
         self.update_suggested_colors()
         self.update_preview()
         
@@ -847,7 +931,7 @@ class DepthClockGUI(ctk.CTk):
             self.suggested_label.pack_forget()
             return
             
-        self.suggested_label.pack(anchor="w", pady=(5, 2))
+        self.suggested_label.pack(anchor="w", pady=(5, 2), before=self.suggested_color_frame)
         
         for color_code in self.extracted_colors:
             btn = ctk.CTkButton(
@@ -994,6 +1078,7 @@ class DepthClockGUI(ctk.CTk):
 
     def on_auto_change_toggled(self):
         self.config_data["auto_change_enabled"] = bool(self.auto_change_switch.get())
+        self.update_rotation_controls_state()
         self.save_config()
 
     def on_interval_changed(self, choice):
@@ -1002,6 +1087,7 @@ class DepthClockGUI(ctk.CTk):
 
     def on_change_mode_changed(self, choice):
         self.config_data["change_mode"] = choice
+        self.update_rotation_controls_state()
         self.save_config()
             
     def on_cutout_mode_changed(self, value):
@@ -1094,8 +1180,9 @@ class DepthClockGUI(ctk.CTk):
             
             self.wallpaper_path = target_wallpaper
             
-            self.raw_wp_image = resize_to_fill(Image.open(target_wallpaper).convert("RGBA"), self.preview_canvas_w, self.preview_canvas_h)
-            self.raw_depth_image = resize_to_fill(Image.open(target_depth_map).convert("L"), self.preview_canvas_w, self.preview_canvas_h)
+            self.source_wp_image = Image.open(target_wallpaper).convert("RGBA")
+            self.source_depth_image = Image.open(target_depth_map).convert("L")
+            self._rescale_preview_images()
             self.extracted_colors = get_dominant_colors(target_wallpaper, num_colors=5)
             
             self.threshold_slider.set(self.config_data["threshold"])
@@ -1133,6 +1220,25 @@ class DepthClockGUI(ctk.CTk):
                 self.auto_color_switch.select()
             else:
                 self.auto_color_switch.deselect()
+
+            if self.config_data.get("auto_change_enabled", False):
+                self.auto_change_switch.select()
+            else:
+                self.auto_change_switch.deselect()
+
+            # Temporarily enable dropdowns so CTkComboBox.set() updates disabled entries cleanly
+            self.interval_dropdown.configure(state="normal")
+            self.change_mode_dropdown.configure(state="normal")
+            self.wp_source_dropdown.configure(state="normal")
+
+            self.interval_dropdown.set(self.config_data.get("auto_change_interval", "1 Hour"))
+            self.change_mode_dropdown.set(self.config_data.get("change_mode", "Online Curated"))
+
+            imported_source = self.config_data.get("random_wp_source", "Picsum Photos (Random)")
+            if imported_source not in WALLPAPER_SOURCE_OPTIONS:
+                imported_source = "Picsum Photos (Random)"
+            self.wp_source_dropdown.set(imported_source)
+            self.update_rotation_controls_state()
                 
             self.pos_x_slider.set(self.config_data["pos_x_ratio"])
             self.pos_y_slider.set(self.config_data["pos_y_ratio"])

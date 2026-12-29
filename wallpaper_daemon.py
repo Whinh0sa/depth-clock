@@ -3,6 +3,8 @@ import sys
 import time
 import json
 import ctypes
+import hashlib
+import shutil
 import numpy as np
 import threading
 import random
@@ -21,6 +23,22 @@ import base64
 
 from wallpaper_sources import CURATED_WALLPAPERS, get_wallpaper_url
 from auto_optimizer import resolve_font_path, auto_optimize_depth_clock
+from monitor_manager import (
+    ARRANGEMENT_DUPLICATE,
+    ARRANGEMENT_PER,
+    ARRANGEMENT_SPAN,
+    DWPOS_FILL,
+    DWPOS_SPAN,
+    FALLBACK_PRIMARY_ID,
+    PAUSE_ALL,
+    PAUSE_PER_DISPLAY,
+    DesktopWallpaperManager,
+    ensure_monitor_profile,
+    get_monitor_profile,
+    get_virtual_bounds,
+    migrate_config,
+    monitor_id_hash,
+)
 
 APP_DIR = os.path.join(os.path.expanduser("~"), ".depthclock")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
@@ -56,15 +74,10 @@ except:
 paused = False
 running = True
 
-# Cache state for render loop optimization
-_cached_wp_path = None
-_cached_wp_img = None
-_cached_depth_path = None
-_cached_depth_img = None
-_cached_wp_screen_w = None
-_cached_wp_screen_h = None
-_cached_depth_screen_w = None
-_cached_depth_screen_h = None
+# Per-monitor cache state for render loop optimization
+# Maps cache_key (monitor device_id or "__span__") -> (path, width, height, PIL.Image)
+_wp_cache = {}
+_depth_cache = {}
 
 def resize_to_fill(img, target_w, target_h):
     img_w, img_h = img.size
@@ -84,8 +97,11 @@ def resize_to_fill(img, target_w, target_h):
         start_y = (new_h - target_h) // 2
         return img_resized.crop((0, start_y, target_w, start_y + target_h))
 
-def set_desktop_wallpaper(image_path):
-    ctypes.windll.user32.SystemParametersInfoW(20, 0, image_path, 3)
+def set_desktop_wallpaper(image_path, monitor_id=None, wallpaper_manager=None):
+    if wallpaper_manager is not None:
+        return wallpaper_manager.set_wallpaper(monitor_id, image_path)
+    with DesktopWallpaperManager() as mgr:
+        return mgr.set_wallpaper(monitor_id, image_path)
 
 def set_lockscreen_wallpaper(image_path):
     """
@@ -108,91 +124,112 @@ def set_lockscreen_wallpaper(image_path):
     except Exception as e:
         print("Failed to sync lockscreen wallpaper:", e)
 
-def is_fullscreen_app_active(screen_w, screen_h):
+def _window_covers_rect(win_rect, mon_rect):
+    wl, wt, wr, wb = win_rect
+    ml, mt, mr, mb = mon_rect
+    return wl <= ml and wt <= mt and wr >= mr and wb >= mb
+
+def is_fullscreen_app_active(monitors=None):
+    """
+    Detect which monitor device IDs are covered by a fullscreen foreground window.
+    Returns a set of monitor device IDs (empty set if no fullscreen app is active).
+    """
     hwnd = win32gui.GetForegroundWindow()
     if not hwnd:
-        return False
-        
+        return set()
+
     class_name = win32gui.GetClassName(hwnd)
     if class_name in ["WorkerW", "Progman", "Shell_TrayWnd", "DV2ControlHost"]:
-        return False
-        
+        return set()
+
     try:
-        rect = win32gui.GetWindowRect(hwnd)
-        width = rect[2] - rect[0]
-        height = rect[3] - rect[1]
-        
-        if width >= screen_w and height >= screen_h:
-            return True
-    except:
+        win_rect = win32gui.GetWindowRect(hwnd)
+    except Exception:
+        return set()
+
+    covered_ids = set()
+
+    # Query foreground monitor via MonitorFromWindow + GetMonitorInfo
+    fg_mon_rect = None
+    fg_mon_device = None
+    try:
+        monitor_nearest = getattr(win32con, "MONITOR_DEFAULTTONEAREST", 2)
+        hmon = win32api.MonitorFromWindow(hwnd, monitor_nearest)
+        if hmon:
+            mon_info = win32api.GetMonitorInfo(hmon)
+            if isinstance(mon_info, dict):
+                raw_rect = mon_info.get("Monitor")
+                if raw_rect and len(raw_rect) == 4:
+                    fg_mon_rect = tuple(int(v) for v in raw_rect)
+                if mon_info.get("Device"):
+                    fg_mon_device = str(mon_info["Device"])
+    except Exception:
         pass
-    return False
 
-def render_and_apply():
-    global _cached_wp_path, _cached_wp_img, _cached_depth_path, _cached_depth_img
-    global _cached_wp_screen_w, _cached_wp_screen_h, _cached_depth_screen_w, _cached_depth_screen_h
+    if monitors:
+        for mon in monitors:
+            if _window_covers_rect(win_rect, mon.rect):
+                covered_ids.add(mon.device_id)
+            elif fg_mon_rect is not None and _window_covers_rect(win_rect, fg_mon_rect):
+                if mon.rect == fg_mon_rect or (fg_mon_device and mon.device_id == fg_mon_device):
+                    covered_ids.add(mon.device_id)
+        return covered_ids
 
-    if not os.path.exists(CONFIG_PATH):
-        return False
-        
-    try:
-        with open(CONFIG_PATH, "r") as f:
-            config = json.load(f)
-    except Exception as e:
-        print(f"Error loading config: {e}")
-        return False
-        
-    wallpaper_path = config.get("wallpaper_path", "")
-    depth_map_path = config.get("depth_map_path", "")
-    threshold = config.get("threshold", 128)
-    blur_radius = config.get("blur_radius", 2)
-    transition_width = config.get("transition_width", 10)
-    
-    font_family = config.get("font_family", "Segoe UI")
-    font_size = config.get("font_size", 120)
-    color = config.get("color", "#FFFFFF")
-    format_24h = config.get("format_24h", True)
-    show_date = config.get("show_date", True)
-    sync_lockscreen = config.get("sync_lockscreen", False)
-    
-    if not os.path.exists(wallpaper_path):
-        return False
-        
-    screen_w = win32api.GetSystemMetrics(0)
-    screen_h = win32api.GetSystemMetrics(1)
-    
-    # 1. Load wallpaper and crop to cover screen
-    if (_cached_wp_img is not None and
-        _cached_wp_path == wallpaper_path and
-        _cached_wp_screen_w == screen_w and
-        _cached_wp_screen_h == screen_h):
-        wp_img = _cached_wp_img
-    else:
-        wp_raw = Image.open(wallpaper_path).convert("RGBA")
-        wp_img = resize_to_fill(wp_raw, screen_w, screen_h)
-        _cached_wp_path = wallpaper_path
-        _cached_wp_img = wp_img
-        _cached_wp_screen_w = screen_w
-        _cached_wp_screen_h = screen_h
-    
-    # 2. Draw text on a copy of the wallpaper
+    # Fallback when caller does not pass monitor list
+    if fg_mon_rect is not None and _window_covers_rect(win_rect, fg_mon_rect):
+        covered_ids.add(fg_mon_device or FALLBACK_PRIMARY_ID)
+    return covered_ids
+
+def _get_cached_wallpaper(cache_key, wallpaper_path, target_w, target_h):
+    cached = _wp_cache.get(cache_key)
+    if cached is not None and cached[0] == wallpaper_path and cached[1] == target_w and cached[2] == target_h:
+        return cached[3]
+    wp_raw = Image.open(wallpaper_path).convert("RGBA")
+    wp_img = resize_to_fill(wp_raw, target_w, target_h)
+    _wp_cache[cache_key] = (wallpaper_path, target_w, target_h, wp_img)
+    return wp_img
+
+def _get_cached_depth(cache_key, depth_map_path, target_w, target_h):
+    cached = _depth_cache.get(cache_key)
+    if cached is not None and cached[0] == depth_map_path and cached[1] == target_w and cached[2] == target_h:
+        return cached[3]
+    depth_raw = Image.open(depth_map_path).convert("L")
+    depth_img = resize_to_fill(depth_raw, target_w, target_h)
+    _depth_cache[cache_key] = (depth_map_path, target_w, target_h, depth_img)
+    return depth_img
+
+def _render_profile_image(profile, target_w, target_h, cache_key):
+    wallpaper_path = profile.get("wallpaper_path", "")
+    depth_map_path = profile.get("depth_map_path", "")
+    threshold = profile.get("threshold", 128)
+    blur_radius = profile.get("blur_radius", 2)
+    transition_width = profile.get("transition_width", 10)
+
+    font_family = profile.get("font_family", "Segoe UI")
+    font_size = profile.get("font_size", 120)
+    color = profile.get("color", "#FFFFFF")
+    format_24h = profile.get("format_24h", True)
+    show_date = profile.get("show_date", True)
+
+    wp_img = _get_cached_wallpaper(cache_key, wallpaper_path, target_w, target_h)
+
     bg_with_clock = wp_img.copy()
     draw = ImageDraw.Draw(bg_with_clock)
-    
-    pos_x = int(screen_w * config.get("pos_x_ratio", 0.5))
-    pos_y = int(screen_h * config.get("pos_y_ratio", 0.3))
-    
+
+    pos_x = int(target_w * profile.get("pos_x_ratio", 0.5))
+    pos_y = int(target_h * profile.get("pos_y_ratio", 0.3))
+
     try:
         resolved_path = resolve_font_path(font_family)
         if resolved_path and os.path.exists(resolved_path):
             font = ImageFont.truetype(resolved_path, font_size)
         else:
             font = ImageFont.load_default()
-    except:
+    except Exception:
         font = ImageFont.load_default()
-        
+
     if show_date:
-        date_str = time.strftime(config.get("date_format", "%a, %b %d"))
+        date_str = time.strftime(profile.get("date_format", "%a, %b %d"))
         date_font_size = max(12, int(font_size * 0.3))
         try:
             resolved_path = resolve_font_path(font_family)
@@ -200,177 +237,300 @@ def render_and_apply():
                 date_font = ImageFont.truetype(resolved_path, date_font_size)
             else:
                 date_font = ImageFont.load_default()
-        except:
+        except Exception:
             date_font = ImageFont.load_default()
-            
-        date_y_offset = int(screen_h * config.get("date_y_offset_ratio", -0.074))
+
+        date_y_offset = int(target_h * profile.get("date_y_offset_ratio", -0.074))
         draw.text((pos_x, pos_y + date_y_offset), date_str, font=date_font, fill=color, anchor="mm")
-        
+
     time_format = "%H:%M" if format_24h else "%I:%M %p"
     time_str = time.strftime(time_format)
     if time_str.startswith("0") and not format_24h:
         time_str = time_str[1:]
-        
-    draw.text((pos_x, pos_y), time_str, font=font, fill=color, anchor="mm")
-    
-    # 3. Apply foreground mask
-    if os.path.exists(depth_map_path):
-        if (_cached_depth_img is not None and
-            _cached_depth_path == depth_map_path and
-            _cached_depth_screen_w == screen_w and
-            _cached_depth_screen_h == screen_h):
-            depth_img = _cached_depth_img
-        else:
-            depth_raw = Image.open(depth_map_path).convert("L")
-            depth_img = resize_to_fill(depth_raw, screen_w, screen_h)
-            _cached_depth_path = depth_map_path
-            _cached_depth_img = depth_img
-            _cached_depth_screen_w = screen_w
-            _cached_depth_screen_h = screen_h
 
+    draw.text((pos_x, pos_y), time_str, font=font, fill=color, anchor="mm")
+
+    if depth_map_path and os.path.exists(depth_map_path):
+        depth_img = _get_cached_depth(cache_key, depth_map_path, target_w, target_h)
         depth_np = np.array(depth_img, dtype=np.float32)
         w = max(1, transition_width)
         t = (depth_np - (threshold - w)) / (2 * w)
         t = np.clip(t, 0.0, 1.0)
-        
+
         alpha_np = (255 * (3 * t**2 - 2 * t**3)).astype(np.uint8)
         mask = Image.fromarray(alpha_np)
-        
+
         if blur_radius > 0:
             mask = mask.filter(ImageFilter.GaussianBlur(blur_radius))
-            
+
         final_image = bg_with_clock.copy()
         final_image.paste(wp_img, (0, 0), mask)
     else:
         final_image = bg_with_clock
-        
-    final_image.convert("RGB").save(TEMP_WALLPAPER_PATH, "PNG")
-    
-    # Apply to Desktop
-    set_desktop_wallpaper(TEMP_WALLPAPER_PATH)
-    
-    # Sync with Lockscreen if requested
-    if sync_lockscreen:
-        # Run in a background thread to prevent GUI/daemon hiccups
-        threading.Thread(target=set_lockscreen_wallpaper, args=(TEMP_WALLPAPER_PATH,), daemon=True).start()
-        
-    return True
 
-def trigger_random_wallpaper():
+    return final_image.convert("RGB")
+
+def _monitor_output_path(monitor_id):
+    return os.path.join(APP_DIR, f"depth_wallpaper_{monitor_id_hash(monitor_id)}.png")
+
+def render_and_apply(paused_monitor_ids=None, wallpaper_manager=None):
+    if not os.path.exists(CONFIG_PATH):
+        return False
+
+    try:
+        with open(CONFIG_PATH, "r") as f:
+            raw_config = json.load(f)
+    except Exception as e:
+        print(f"Error loading config: {e}")
+        return False
+
+    owns_manager = wallpaper_manager is None
+    mgr = wallpaper_manager if wallpaper_manager is not None else DesktopWallpaperManager()
+
+    try:
+        monitors = mgr.get_monitors()
+        if not monitors:
+            return False
+
+        primary_mon = mgr.get_primary_monitor(monitors)
+        is_legacy = not isinstance(raw_config.get("monitors"), dict) or len(raw_config.get("monitors", {})) == 0
+        config = migrate_config(raw_config, primary_monitor_id=primary_mon.device_id)
+
+        if is_legacy:
+            try:
+                os.makedirs(APP_DIR, exist_ok=True)
+                with open(CONFIG_PATH, "w") as f:
+                    json.dump(config, f, indent=4)
+            except Exception as exc:
+                print(f"Failed to persist migrated config: {exc}")
+
+        paused_set = set(paused_monitor_ids or ())
+        arrangement = config.get("arrangement", ARRANGEMENT_PER)
+        pause_policy = config.get("pause_policy", PAUSE_PER_DISPLAY)
+        sync_lockscreen = config.get("sync_lockscreen", False)
+
+        os.makedirs(APP_DIR, exist_ok=True)
+        applied_any = False
+        lockscreen_source_path = None
+
+        if arrangement == ARRANGEMENT_SPAN:
+            all_active_ids = {m.device_id for m in monitors}
+            if paused_set and (pause_policy == PAUSE_ALL or paused_set >= all_active_ids):
+                return False
+
+            profile = get_monitor_profile(config, primary_mon.device_id)
+            wp_path = profile.get("wallpaper_path", "")
+            if not wp_path or not os.path.exists(wp_path):
+                return False
+
+            _, _, virtual_w, virtual_h = get_virtual_bounds(monitors)
+            final_img = _render_profile_image(profile, virtual_w, virtual_h, "__span__")
+            out_path = os.path.join(APP_DIR, "depth_wallpaper_span.png")
+            final_img.save(out_path, "PNG")
+
+            mgr.set_position(DWPOS_SPAN)
+            mgr.set_wallpaper(None, out_path)
+            lockscreen_source_path = out_path
+            applied_any = True
+
+        elif arrangement == ARRANGEMENT_DUPLICATE:
+            profile = get_monitor_profile(config, primary_mon.device_id)
+            wp_path = profile.get("wallpaper_path", "")
+            if not wp_path or not os.path.exists(wp_path):
+                return False
+
+            mgr.set_position(DWPOS_FILL)
+            target_monitors = [primary_mon] if mgr.using_fallback else monitors
+            for mon in target_monitors:
+                if mon.device_id in paused_set:
+                    continue
+                final_img = _render_profile_image(profile, mon.width, mon.height, mon.device_id)
+                out_path = _monitor_output_path(mon.device_id)
+                final_img.save(out_path, "PNG")
+                mgr.set_wallpaper(mon.device_id, out_path)
+                if mon.is_primary or lockscreen_source_path is None:
+                    lockscreen_source_path = out_path
+                applied_any = True
+
+        else:
+            # ARRANGEMENT_PER: independent profile per active monitor
+            mgr.set_position(DWPOS_FILL)
+            target_monitors = [primary_mon] if mgr.using_fallback else monitors
+            for mon in target_monitors:
+                if mon.device_id in paused_set:
+                    continue
+                profile = get_monitor_profile(config, mon.device_id)
+                wp_path = profile.get("wallpaper_path", "")
+                if not wp_path or not os.path.exists(wp_path):
+                    continue
+                final_img = _render_profile_image(profile, mon.width, mon.height, mon.device_id)
+                out_path = _monitor_output_path(mon.device_id)
+                final_img.save(out_path, "PNG")
+                mgr.set_wallpaper(mon.device_id, out_path)
+                if mon.is_primary or lockscreen_source_path is None:
+                    lockscreen_source_path = out_path
+                applied_any = True
+
+        # Sync with Lockscreen if requested (single global lockscreen image)
+        if sync_lockscreen and lockscreen_source_path:
+            threading.Thread(target=set_lockscreen_wallpaper, args=(lockscreen_source_path,), daemon=True).start()
+
+        return applied_any
+    finally:
+        if owns_manager:
+            mgr.close()
+
+def trigger_random_wallpaper(target_monitor_id=None, wallpaper_manager=None):
     global _last_rotation_time
     if not _rotation_lock.acquire(blocking=False):
         print("Wallpaper rotation already in progress, skipping.")
         return
+    owns_manager = wallpaper_manager is None
+    mgr = wallpaper_manager if wallpaper_manager is not None else DesktopWallpaperManager()
     try:
         _last_rotation_time = time.time()
         if os.path.exists(CONFIG_PATH):
             with open(CONFIG_PATH, "r") as f:
-                config = json.load(f)
+                raw_config = json.load(f)
         else:
-            config = {}
+            raw_config = {}
 
+        monitors = mgr.get_monitors()
+        primary_mon = mgr.get_primary_monitor(monitors)
+        config = migrate_config(raw_config, primary_monitor_id=primary_mon.device_id)
+
+        arrangement = config.get("arrangement", ARRANGEMENT_PER)
         change_mode = config.get("change_mode", "Online Curated")
         random_wp_source = config.get("random_wp_source", "Picsum Photos (Random)")
-        cutout_mode = config.get("cutout_mode", "Gradient Depth (MiDaS)")
-        current_wp = config.get("wallpaper_path", "")
 
-        # Try gallery mode if selected
+        # Determine which (monitor_id, width, height) targets to rotate
+        targets = []
+        if arrangement == ARRANGEMENT_SPAN:
+            _, _, virtual_w, virtual_h = get_virtual_bounds(monitors)
+            targets.append((primary_mon.device_id, virtual_w, virtual_h))
+        elif arrangement == ARRANGEMENT_DUPLICATE:
+            targets.append((primary_mon.device_id, primary_mon.width, primary_mon.height))
+        else:
+            if target_monitor_id is not None:
+                matched = [m for m in monitors if m.device_id == target_monitor_id]
+                mon = matched[0] if matched else primary_mon
+                targets.append((mon.device_id, mon.width, mon.height))
+            else:
+                for mon in monitors:
+                    targets.append((mon.device_id, mon.width, mon.height))
+
+        # Pre-scan local gallery candidates if gallery mode is selected
+        gallery_candidates = []
         if change_mode == "Local Gallery History" and os.path.exists(GALLERY_DIR) and os.path.exists(GALLERY_DEPTH_DIR):
-            candidates = []
             for f in os.listdir(GALLERY_DIR):
                 if f.endswith(".png"):
                     wp_f = os.path.join(GALLERY_DIR, f)
                     dp_f = os.path.join(GALLERY_DEPTH_DIR, f)
                     if os.path.exists(dp_f):
-                        candidates.append((wp_f, dp_f))
+                        gallery_candidates.append((wp_f, dp_f))
 
-            if candidates:
-                if len(candidates) > 1:
-                    pool = [c for c in candidates if c[0] != current_wp]
-                    selected = random.choice(pool if pool else candidates)
+        depth_engine_instance = None
+
+        for mon_id, target_w, target_h in targets:
+            profile = ensure_monitor_profile(config, mon_id)
+            cutout_mode = profile.get("cutout_mode", "Gradient Depth (MiDaS)")
+            current_wp = profile.get("wallpaper_path", "")
+
+            if change_mode == "Local Gallery History" and gallery_candidates:
+                if len(gallery_candidates) > 1:
+                    pool = [c for c in gallery_candidates if c[0] != current_wp]
+                    selected = random.choice(pool if pool else gallery_candidates)
                 else:
-                    selected = candidates[0]
+                    selected = gallery_candidates[0]
 
-                print(f"Rotating from gallery: {selected[0]}")
-                config["wallpaper_path"] = selected[0]
-                config["depth_map_path"] = selected[1]
-                with open(CONFIG_PATH, "w") as f:
-                    json.dump(config, f, indent=4)
-                render_and_apply()
-                return
+                print(f"Rotating monitor {mon_id} from gallery: {selected[0]}")
+                profile["wallpaper_path"] = selected[0]
+                profile["depth_map_path"] = selected[1]
+                try:
+                    opt = auto_optimize_depth_clock(
+                        Image.open(selected[0]),
+                        Image.open(selected[1]),
+                        target_w,
+                        target_h,
+                    )
+                    profile.update(opt)
+                except Exception as opt_err:
+                    print("Auto-optimization warning:", opt_err)
+                continue
 
-        # Online Curated mode
-        print(f"Fetching online wallpaper from source: {random_wp_source}...")
-        screen_w = win32api.GetSystemMetrics(0)
-        screen_h = win32api.GetSystemMetrics(1)
-        url = get_wallpaper_url(random_wp_source, screen_w, screen_h)
+            # Online Curated mode
+            print(f"Fetching online wallpaper for {mon_id} ({target_w}x{target_h}) from: {random_wp_source}...")
+            url = get_wallpaper_url(random_wp_source, target_w, target_h)
+            headers = {'User-Agent': 'Mozilla/5.0'}
+            req = urllib.request.Request(url, headers=headers)
 
-        headers = {'User-Agent': 'Mozilla/5.0'}
-        req = urllib.request.Request(url, headers=headers)
+            os.makedirs(APP_DIR, exist_ok=True)
+            mon_hash = monitor_id_hash(mon_id)
+            mon_wp_path = os.path.join(APP_DIR, f"random_wallpaper_{mon_hash}.jpg")
+            mon_depth_path = os.path.join(APP_DIR, f"wallpaper_depth_{mon_hash}.png")
+
+            with urllib.request.urlopen(req) as response:
+                with open(mon_wp_path, 'wb') as out_file:
+                    out_file.write(response.read())
+
+            if depth_engine_instance is None:
+                from depth_engine import DepthEngine
+                depth_engine_instance = DepthEngine()
+
+            if "Salient Subject" in cutout_mode:
+                model_type = "u2net" if "176MB" in cutout_mode else "u2netp"
+                u2net_path = os.path.join(APP_DIR, "u2net.onnx" if model_type == "u2net" else "u2netp.onnx")
+                if not os.path.exists(u2net_path):
+                    from depth_engine import download_u2net
+                    download_u2net(model_type)
+                depth = depth_engine_instance.compute_subject_mask(mon_wp_path, model_type)
+            else:
+                depth = depth_engine_instance.compute_depth(mon_wp_path)
+
+            Image.fromarray(depth).save(mon_depth_path)
+
+            # Cache in gallery
+            try:
+                os.makedirs(GALLERY_DIR, exist_ok=True)
+                os.makedirs(GALLERY_DEPTH_DIR, exist_ok=True)
+                with open(mon_wp_path, 'rb') as f:
+                    h = hashlib.sha256(f.read()).hexdigest()
+                cached_wp = os.path.join(GALLERY_DIR, f"{h}.png")
+                cached_depth = os.path.join(GALLERY_DEPTH_DIR, f"{h}.png")
+                if not os.path.exists(cached_wp):
+                    shutil.copy(mon_wp_path, cached_wp)
+                if not os.path.exists(cached_depth):
+                    shutil.copy(mon_depth_path, cached_depth)
+            except Exception as cache_err:
+                print("Failed to cache in gallery:", cache_err)
+
+            profile["wallpaper_path"] = mon_wp_path
+            profile["depth_map_path"] = mon_depth_path
+
+            # Automatically optimize depth clock layout per monitor at native resolution
+            try:
+                opt = auto_optimize_depth_clock(
+                    Image.open(mon_wp_path),
+                    Image.fromarray(depth),
+                    target_w,
+                    target_h,
+                )
+                profile.update(opt)
+                print(f"Auto-optimized layout for {mon_id}:", opt)
+            except Exception as opt_err:
+                print("Auto-optimization warning:", opt_err)
 
         os.makedirs(APP_DIR, exist_ok=True)
-        with urllib.request.urlopen(req) as response:
-            with open(RANDOM_WP_PATH, 'wb') as out_file:
-                out_file.write(response.read())
-
-        # Generate depth/cutout map
-        from depth_engine import DepthEngine
-        engine = DepthEngine()
-
-        if "Salient Subject" in cutout_mode:
-            model_type = "u2net" if "176MB" in cutout_mode else "u2netp"
-            u2net_path = os.path.join(APP_DIR, "u2net.onnx" if model_type == "u2net" else "u2netp.onnx")
-            if not os.path.exists(u2net_path):
-                from depth_engine import download_u2net
-                download_u2net(model_type)
-            depth = engine.compute_subject_mask(RANDOM_WP_PATH, model_type)
-        else:
-            depth = engine.compute_depth(RANDOM_WP_PATH)
-
-        full_depth_path = os.path.join(APP_DIR, "wallpaper_depth.png")
-        Image.fromarray(depth).save(full_depth_path)
-
-        # Cache in gallery
-        try:
-            import hashlib
-            import shutil
-            os.makedirs(GALLERY_DIR, exist_ok=True)
-            os.makedirs(GALLERY_DEPTH_DIR, exist_ok=True)
-            with open(RANDOM_WP_PATH, 'rb') as f:
-                h = hashlib.sha256(f.read()).hexdigest()
-            cached_wp = os.path.join(GALLERY_DIR, f"{h}.png")
-            cached_depth = os.path.join(GALLERY_DEPTH_DIR, f"{h}.png")
-            if not os.path.exists(cached_wp):
-                shutil.copy(RANDOM_WP_PATH, cached_wp)
-            if not os.path.exists(cached_depth):
-                shutil.copy(full_depth_path, cached_depth)
-        except Exception as cache_err:
-            print("Failed to cache in gallery:", cache_err)
-
-        config["wallpaper_path"] = RANDOM_WP_PATH
-        config["depth_map_path"] = full_depth_path
-
-        # Automatically optimize depth clock layout for seamless overlap and contrast
-        try:
-            opt = auto_optimize_depth_clock(
-                Image.open(RANDOM_WP_PATH),
-                Image.fromarray(depth),
-                screen_w,
-                screen_h
-            )
-            config.update(opt)
-            print("Auto-optimized layout:", opt)
-        except Exception as opt_err:
-            print("Auto-optimization warning:", opt_err)
-
         with open(CONFIG_PATH, "w") as f:
             json.dump(config, f, indent=4)
 
         print("Random wallpaper processed and saved.")
-        render_and_apply()
+        render_and_apply(wallpaper_manager=mgr)
     except Exception as e:
         print("Error fetching random wallpaper:", e)
     finally:
+        if owns_manager:
+            mgr.close()
         _rotation_lock.release()
 
 # Tray actions
@@ -422,68 +582,98 @@ def create_tray_icon():
     icon = pystray.Icon("depthclock", image, "Depth Clock", menu)
     return icon
 
-def daemon_loop():
+def compute_paused_monitors(active_monitors, fullscreen_ids, pause_policy):
+    """Return the set of monitor device IDs to pause based on fullscreen coverage and pause_policy."""
+    if not fullscreen_ids:
+        return set()
+    if pause_policy == PAUSE_ALL:
+        return {m.device_id for m in active_monitors}
+    return set(fullscreen_ids)
+
+def daemon_loop(wallpaper_manager=None):
     global paused, running, _last_rotation_time
-    screen_w = win32api.GetSystemMetrics(0)
-    screen_h = win32api.GetSystemMetrics(1)
-    
+
     last_minute = -1
     last_config_mtime = 0
-    was_fullscreen_paused = False
-    
-    while running:
-        # Fullscreen app check
-        if is_fullscreen_app_active(screen_w, screen_h):
-            if not was_fullscreen_paused:
-                print("Fullscreen app detected. Suspending updates...")
-                was_fullscreen_paused = True
-            time.sleep(5.0)
-            continue
-            
-        if was_fullscreen_paused:
-            print("Returned to desktop. Resuming updates...")
-            was_fullscreen_paused = False
-            render_and_apply()
-            
-        if paused:
-            time.sleep(1.0)
-            continue
-            
-        current_time_struct = time.localtime()
-        current_minute = current_time_struct.tm_min
-        
-        config_modified = False
-        config = {}
-        if os.path.exists(CONFIG_PATH):
-            try:
-                mtime = os.path.getmtime(CONFIG_PATH)
-                if mtime > last_config_mtime:
-                    last_config_mtime = mtime
-                    config_modified = True
-                with open(CONFIG_PATH, "r") as f:
-                    config = json.load(f)
-            except Exception:
-                pass
-                
-        # Check auto-change wallpaper interval
-        if config.get("auto_change_enabled", False):
-            interval_str = config.get("auto_change_interval", "1 Hour")
-            interval_sec = INTERVAL_SECONDS.get(interval_str, 3600)
-            now = time.time()
-            if (now - _last_rotation_time) >= interval_sec:
-                print(f"Auto-change interval reached ({interval_str}). Rotating wallpaper...")
-                _last_rotation_time = now
-                threading.Thread(target=trigger_random_wallpaper, daemon=True).start()
+    prev_paused_monitors = set()
 
-        if current_minute != last_minute or config_modified:
-            last_minute = current_minute
-            print(f"Updating wallpaper: {time.strftime('%H:%M:%S')}")
-            try:
-                render_and_apply()
-            except Exception as e:
-                print(f"Error rendering: {e}")
-                
-        time.sleep(1.0)
+    owns_manager = wallpaper_manager is None
+    mgr = wallpaper_manager if wallpaper_manager is not None else DesktopWallpaperManager()
+
+    try:
+        while running:
+            active_monitors = mgr.get_monitors()
+            active_ids = {m.device_id for m in active_monitors}
+
+            config_modified = False
+            config = {}
+            if os.path.exists(CONFIG_PATH):
+                try:
+                    mtime = os.path.getmtime(CONFIG_PATH)
+                    if mtime > last_config_mtime:
+                        last_config_mtime = mtime
+                        config_modified = True
+                    with open(CONFIG_PATH, "r") as f:
+                        config = json.load(f)
+                except Exception:
+                    pass
+
+            pause_policy = config.get("pause_policy", PAUSE_PER_DISPLAY)
+            fullscreen_ids = is_fullscreen_app_active(active_monitors)
+            paused_monitors = compute_paused_monitors(active_monitors, fullscreen_ids, pause_policy)
+
+            # Log transitions into/out of fullscreen pause
+            newly_paused = paused_monitors - prev_paused_monitors
+            resumed_monitors = prev_paused_monitors - paused_monitors
+            if newly_paused:
+                print(f"Fullscreen app detected. Pausing monitors: {sorted(newly_paused)}")
+
+            # If all active monitors are paused, wait and re-check
+            if active_ids and paused_monitors >= active_ids:
+                prev_paused_monitors = paused_monitors
+                time.sleep(5.0)
+                continue
+
+            if resumed_monitors:
+                print(f"Returned to desktop on monitors: {sorted(resumed_monitors)}. Resuming updates...")
+                prev_paused_monitors = paused_monitors
+                if not paused:
+                    try:
+                        render_and_apply(paused_monitor_ids=paused_monitors, wallpaper_manager=mgr)
+                    except Exception as e:
+                        print(f"Error rendering on resume: {e}")
+
+            prev_paused_monitors = paused_monitors
+
+            if paused:
+                time.sleep(1.0)
+                continue
+
+            current_time_struct = time.localtime()
+            current_minute = current_time_struct.tm_min
+
+            # Check auto-change wallpaper interval
+            if config.get("auto_change_enabled", False):
+                interval_str = config.get("auto_change_interval", "1 Hour")
+                interval_sec = INTERVAL_SECONDS.get(interval_str, 3600)
+                now = time.time()
+                if (now - _last_rotation_time) >= interval_sec:
+                    print(f"Auto-change interval reached ({interval_str}). Rotating wallpaper...")
+                    _last_rotation_time = now
+                    threading.Thread(target=trigger_random_wallpaper, daemon=True).start()
+
+            if current_minute != last_minute or config_modified:
+                last_minute = current_minute
+                print(f"Updating wallpaper: {time.strftime('%H:%M:%S')}")
+                try:
+                    render_and_apply(paused_monitor_ids=paused_monitors, wallpaper_manager=mgr)
+                except Exception as e:
+                    print(f"Error rendering: {e}")
+
+            time.sleep(1.0)
+    finally:
+        if owns_manager:
+            mgr.close()
 
 # Global mutex handle to prevent garbage collection
 daemon_mutex = None

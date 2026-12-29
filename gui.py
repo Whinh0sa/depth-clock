@@ -49,6 +49,36 @@ PREMIUM_COLORS = [
 
 from wallpaper_sources import CURATED_WALLPAPERS, WALLPAPER_SOURCE_OPTIONS, get_wallpaper_url
 from auto_optimizer import get_available_fonts, auto_optimize_depth_clock
+from monitor_manager import (
+    ARRANGEMENT_DUPLICATE,
+    ARRANGEMENT_LABELS,
+    ARRANGEMENT_PER,
+    ARRANGEMENT_SPAN,
+    LABEL_TO_ARRANGEMENT,
+    LABEL_TO_PAUSE_POLICY,
+    PAUSE_ALL,
+    PAUSE_PER_DISPLAY,
+    PAUSE_POLICY_LABELS,
+    DesktopWallpaperManager,
+    ensure_monitor_profile,
+    get_monitor_profile,
+    get_virtual_bounds,
+    migrate_config,
+    monitor_id_hash,
+)
+
+
+def compute_preview_dimensions(target_w, target_h, max_w=620, max_h=350):
+    """Compute preview canvas (width, height) preserving target aspect ratio within max bounds."""
+    if target_w <= 0 or target_h <= 0:
+        return (max_w, max_h)
+    aspect = target_w / target_h
+    w = max_w
+    h = int(round(w / aspect))
+    if h > max_h:
+        h = max_h
+        w = int(round(h * aspect))
+    return (max(1, w), max(1, h))
 
 
 
@@ -117,16 +147,24 @@ ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
 class DepthClockGUI(ctk.CTk):
-    def __init__(self):
+    def __init__(self, wallpaper_manager=None):
         super().__init__()
         
         self.title("Windows Depth Clock - Settings")
-        self.geometry("1120x720")
+        self.geometry("1120x760")
         self.resizable(False, False)
         
         # Ensure gallery subfolders exist
         os.makedirs(GALLERY_DIR, exist_ok=True)
         os.makedirs(GALLERY_DEPTH_DIR, exist_ok=True)
+        
+        # Initialize monitor manager and enumerate connected displays
+        self._owns_manager = wallpaper_manager is None
+        self.wallpaper_manager = wallpaper_manager if wallpaper_manager is not None else DesktopWallpaperManager()
+        self.monitors = self.wallpaper_manager.get_monitors()
+        self.primary_monitor = self.wallpaper_manager.get_primary_monitor(self.monitors)
+        self.selected_monitor_id = self.primary_monitor.device_id
+        self.monitor_buttons = {}
         
         # Initialize default values
         self.wallpaper_path = ""
@@ -138,54 +176,163 @@ class DepthClockGUI(ctk.CTk):
         self.suggested_buttons = []
         self.gallery_buttons = []
         
-        # Fetch screen size
-        self.screen_w = win32api.GetSystemMetrics(0)
-        self.screen_h = win32api.GetSystemMetrics(1)
-        
-        # Calculate preview canvas dimensions to exactly match screen aspect ratio
-        screen_aspect = self.screen_w / self.screen_h
-        self.preview_canvas_w = 620
-        self.preview_canvas_h = int(self.preview_canvas_w / screen_aspect)
-        
-        self.config_data = {
-            "wallpaper_path": "",
-            "depth_map_path": "",
-            "threshold": 128,
-            "blur_radius": 2,
-            "transition_width": 10,
-            "font_family": "Segoe UI",
-            "font_size": 120,
-            "color": "#FFFFFF",
-            "pos_x_ratio": 0.5,
-            "pos_y_ratio": 0.3,
-            "format_24h": True,
-            "show_date": True,
-            "date_format": "%a, %b %d",
-            "date_y_offset_ratio": -0.074,
-            "sync_lockscreen": False,
-            "auto_color": False,
-            "cutout_mode": "Gradient Depth (MiDaS)",
-            "auto_change_enabled": False,
-            "auto_change_interval": "1 Hour",
-            "change_mode": "Online Curated",
-            "random_wp_source": "Picsum Photos (Random)"
-        }
-        
+        self.config_data = migrate_config({}, primary_monitor_id=self.primary_monitor.device_id)
         self.load_saved_config()
+        
+        # Compute screen and preview dimensions for active target
+        self.screen_w, self.screen_h = self._get_active_target_dimensions()
+        self.preview_canvas_w, self.preview_canvas_h = compute_preview_dimensions(self.screen_w, self.screen_h)
+        
         self.create_widgets()
+        self._update_monitor_strip_highlight()
+        try:
+            self.protocol("WM_DELETE_WINDOW", self.on_close)
+        except Exception:
+            pass
         
         # Start engine loading thread
         threading.Thread(target=self.initialize_depth_engine, daemon=True).start()
-        
+
+    def on_close(self):
+        if self._owns_manager and self.wallpaper_manager is not None:
+            self.wallpaper_manager.close()
+        self.destroy()
+
+    def get_selected_monitor(self):
+        for mon in self.monitors:
+            if mon.device_id == self.selected_monitor_id:
+                return mon
+        return self.primary_monitor
+
+    def get_active_profile(self):
+        return ensure_monitor_profile(self.config_data, self.selected_monitor_id)
+
+    def _get_active_target_dimensions(self):
+        if self.config_data.get("arrangement", ARRANGEMENT_PER) == ARRANGEMENT_SPAN:
+            _, _, vw, vh = get_virtual_bounds(self.monitors)
+            return (vw, vh)
+        mon = self.get_selected_monitor()
+        return (mon.width, mon.height)
+
+    def _resize_preview_canvas_for_active_target(self):
+        self.screen_w, self.screen_h = self._get_active_target_dimensions()
+        self.preview_canvas_w, self.preview_canvas_h = compute_preview_dimensions(self.screen_w, self.screen_h)
+        if hasattr(self, "preview_canvas") and self.preview_canvas is not None:
+            self.preview_canvas.configure(width=self.preview_canvas_w, height=self.preview_canvas_h)
+
+    def _update_monitor_strip_highlight(self):
+        for mon_id, btn in self.monitor_buttons.items():
+            if mon_id == self.selected_monitor_id:
+                btn.configure(fg_color="#1f538d", text_color="white")
+            else:
+                btn.configure(fg_color="transparent", text_color=("gray10", "#DCE4EE"))
+
+    def _sync_controls_from_profile(self):
+        profile = self.get_active_profile()
+        self.wallpaper_path = profile.get("wallpaper_path", "")
+
+        self.threshold_slider.set(profile["threshold"])
+        self.threshold_val_lbl.configure(text=f"Value: {profile['threshold']}")
+
+        self.blur_slider.set(profile["blur_radius"])
+        self.blur_val_lbl.configure(text=f"Radius: {profile['blur_radius']}px")
+
+        self.transition_slider.set(profile.get("transition_width", 10))
+        self.transition_val_lbl.configure(text=f"Width: {profile.get('transition_width', 10)}px")
+
+        saved_font = profile.get("font_family", "Segoe UI")
+        if hasattr(self, "available_fonts") and saved_font not in self.available_fonts and self.available_fonts:
+            saved_font = self.available_fonts[0]
+        self.font_combobox.set(saved_font)
+
+        self.font_size_slider.set(profile["font_size"])
+        self.font_size_val_lbl.configure(text=f"{profile['font_size']} px")
+
+        saved_mode = profile.get("cutout_mode", "Gradient Depth (MiDaS)")
+        if saved_mode == "Salient Subject (U-2-Net)":
+            saved_mode = "Salient Subject (U-2-Netp - 4.7MB)"
+        self.cutout_mode_dropdown.set(saved_mode)
+
+        self.pos_x_slider.set(profile["pos_x_ratio"])
+        self.pos_y_slider.set(profile["pos_y_ratio"])
+        self.date_y_offset_slider.set(profile.get("date_y_offset_ratio", -0.074))
+
+        if profile.get("format_24h", True):
+            self.format_switch.select()
+        else:
+            self.format_switch.deselect()
+
+        if profile.get("show_date", True):
+            self.date_switch.select()
+        else:
+            self.date_switch.deselect()
+
+        if profile.get("auto_color", False):
+            self.auto_color_switch.select()
+        else:
+            self.auto_color_switch.deselect()
+
+    def _reload_preview_images_for_active_profile(self):
+        profile = self.get_active_profile()
+        wp_path = profile.get("wallpaper_path", "")
+        depth_path = profile.get("depth_map_path", "")
+
+        self.wallpaper_path = wp_path
+        if wp_path and os.path.exists(wp_path):
+            try:
+                wp_raw = Image.open(wp_path).convert("RGBA")
+                self.raw_wp_image = resize_to_fill(wp_raw, self.preview_canvas_w, self.preview_canvas_h)
+                self.extracted_colors = get_dominant_colors(wp_path, num_colors=5)
+                if depth_path and os.path.exists(depth_path):
+                    depth_raw = Image.open(depth_path).convert("L")
+                    self.raw_depth_image = resize_to_fill(depth_raw, self.preview_canvas_w, self.preview_canvas_h)
+                else:
+                    self.raw_depth_image = Image.new("L", (self.preview_canvas_w, self.preview_canvas_h), 0)
+                self.update_suggested_colors()
+                self.update_preview()
+                return
+            except Exception as e:
+                print(f"Failed to reload preview images for {self.selected_monitor_id}: {e}")
+
+        self.raw_wp_image = None
+        self.raw_depth_image = None
+        self.extracted_colors = []
+        self.update_suggested_colors()
+        if hasattr(self, "preview_canvas") and self.preview_canvas is not None:
+            self.preview_canvas.delete("all")
+
+    def select_monitor(self, monitor_id):
+        self.selected_monitor_id = monitor_id
+        ensure_monitor_profile(self.config_data, monitor_id)
+        self._update_monitor_strip_highlight()
+        self._resize_preview_canvas_for_active_target()
+        self._sync_controls_from_profile()
+        self._reload_preview_images_for_active_profile()
+        mon = self.get_selected_monitor()
+        self.info_lbl.configure(text=f"Configuring {mon.display_label}")
+
     def load_saved_config(self):
+        raw_saved = {}
+        is_legacy = False
         if os.path.exists(CONFIG_PATH):
             try:
                 with open(CONFIG_PATH, "r") as f:
-                    saved = json.load(f)
-                    self.config_data.update(saved)
-                    self.wallpaper_path = self.config_data["wallpaper_path"]
+                    raw_saved = json.load(f)
+                is_legacy = not isinstance(raw_saved.get("monitors"), dict) or len(raw_saved.get("monitors", {})) == 0
             except Exception as e:
                 print("Failed to load config:", e)
+
+        self.config_data = migrate_config(raw_saved, primary_monitor_id=self.primary_monitor.device_id)
+        for mon in self.monitors:
+            ensure_monitor_profile(self.config_data, mon.device_id)
+
+        if is_legacy and raw_saved:
+            try:
+                self.save_config()
+            except Exception as e:
+                print("Failed to persist migrated config:", e)
+
+        self.wallpaper_path = self.get_active_profile().get("wallpaper_path", "")
 
     def save_config(self):
         os.makedirs(APP_DIR, exist_ok=True)
@@ -295,6 +442,7 @@ class DepthClockGUI(ctk.CTk):
         self.wp_source_dropdown.pack(fill="x", padx=15, pady=2)
         
         # Tabview for styling properties
+        profile = self.get_active_profile()
         tabview = ctk.CTkTabview(left_panel)
         tabview.pack(fill="both", expand=True, padx=10, pady=5)
         
@@ -309,7 +457,7 @@ class DepthClockGUI(ctk.CTk):
         # --- DEPTH TAB ---
         ctk.CTkLabel(depth_tab, text="Outline Cutout Mode", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(5, 2))
         self.cutout_mode_dropdown = ctk.CTkComboBox(depth_tab, values=["Gradient Depth (MiDaS)", "Salient Subject (U-2-Netp - 4.7MB)", "Salient Subject (U-2-Net - 176MB)"], command=self.on_cutout_mode_changed)
-        saved_mode = self.config_data.get("cutout_mode", "Gradient Depth (MiDaS)")
+        saved_mode = profile.get("cutout_mode", "Gradient Depth (MiDaS)")
         if saved_mode == "Salient Subject (U-2-Net)":
             saved_mode = "Salient Subject (U-2-Netp - 4.7MB)"
         self.cutout_mode_dropdown.set(saved_mode)
@@ -317,33 +465,33 @@ class DepthClockGUI(ctk.CTk):
         
         ctk.CTkLabel(depth_tab, text="Foreground Threshold", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 5))
         self.threshold_slider = ctk.CTkSlider(depth_tab, from_=0, to=255, command=self.on_threshold_changed)
-        self.threshold_slider.set(self.config_data["threshold"])
+        self.threshold_slider.set(profile["threshold"])
         self.threshold_slider.pack(fill="x", pady=5)
         
-        self.threshold_val_lbl = ctk.CTkLabel(depth_tab, text=f"Value: {self.config_data['threshold']}", font=("Segoe UI", 12))
+        self.threshold_val_lbl = ctk.CTkLabel(depth_tab, text=f"Value: {profile['threshold']}", font=("Segoe UI", 12))
         self.threshold_val_lbl.pack(anchor="e")
         
         ctk.CTkLabel(depth_tab, text="Edge Softness (Blur)", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 5))
         self.blur_slider = ctk.CTkSlider(depth_tab, from_=0, to=10, command=self.on_blur_changed)
-        self.blur_slider.set(self.config_data["blur_radius"])
+        self.blur_slider.set(profile["blur_radius"])
         self.blur_slider.pack(fill="x", pady=5)
         
-        self.blur_val_lbl = ctk.CTkLabel(depth_tab, text=f"Radius: {self.config_data['blur_radius']}px", font=("Segoe UI", 12))
+        self.blur_val_lbl = ctk.CTkLabel(depth_tab, text=f"Radius: {profile['blur_radius']}px", font=("Segoe UI", 12))
         self.blur_val_lbl.pack(anchor="e")
         
         ctk.CTkLabel(depth_tab, text="Edge Detail (Smoothstep Width)", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 5))
         self.transition_slider = ctk.CTkSlider(depth_tab, from_=1, to=50, command=self.on_transition_changed)
-        self.transition_slider.set(self.config_data.get("transition_width", 10))
+        self.transition_slider.set(profile.get("transition_width", 10))
         self.transition_slider.pack(fill="x", pady=5)
         
-        self.transition_val_lbl = ctk.CTkLabel(depth_tab, text=f"Width: {self.config_data.get('transition_width', 10)}px", font=("Segoe UI", 12))
+        self.transition_val_lbl = ctk.CTkLabel(depth_tab, text=f"Width: {profile.get('transition_width', 10)}px", font=("Segoe UI", 12))
         self.transition_val_lbl.pack(anchor="e")
         
         # --- CLOCK STYLE TAB ---
         ctk.CTkLabel(clock_tab, text="Font Family", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(5, 5))
         self.available_fonts = get_available_fonts()
         self.font_combobox = ctk.CTkComboBox(clock_tab, values=self.available_fonts, command=self.on_font_changed)
-        saved_font = self.config_data.get("font_family", "Segoe UI")
+        saved_font = profile.get("font_family", "Segoe UI")
         if saved_font not in self.available_fonts:
             saved_font = self.available_fonts[0]
         self.font_combobox.set(saved_font)
@@ -351,10 +499,10 @@ class DepthClockGUI(ctk.CTk):
         
         ctk.CTkLabel(clock_tab, text="Font Size", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(5, 5))
         self.font_size_slider = ctk.CTkSlider(clock_tab, from_=10, to=500, command=self.on_size_changed)
-        self.font_size_slider.set(self.config_data["font_size"])
+        self.font_size_slider.set(profile["font_size"])
         self.font_size_slider.pack(fill="x", pady=5)
         
-        self.font_size_val_lbl = ctk.CTkLabel(clock_tab, text=f"{self.config_data['font_size']} px", font=("Segoe UI", 12))
+        self.font_size_val_lbl = ctk.CTkLabel(clock_tab, text=f"{profile['font_size']} px", font=("Segoe UI", 12))
         self.font_size_val_lbl.pack(anchor="e")
         
         # Font Color Presets
@@ -383,17 +531,17 @@ class DepthClockGUI(ctk.CTk):
         # --- CLOCK POS TAB ---
         ctk.CTkLabel(position_tab, text="Horizontal Position (X)", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 5))
         self.pos_x_slider = ctk.CTkSlider(position_tab, from_=-1.0, to=2.0, command=self.on_pos_x_changed)
-        self.pos_x_slider.set(self.config_data["pos_x_ratio"])
+        self.pos_x_slider.set(profile["pos_x_ratio"])
         self.pos_x_slider.pack(fill="x", pady=5)
         
         ctk.CTkLabel(position_tab, text="Vertical Position (Y)", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 5))
         self.pos_y_slider = ctk.CTkSlider(position_tab, from_=-1.0, to=2.0, command=self.on_pos_y_changed)
-        self.pos_y_slider.set(self.config_data["pos_y_ratio"])
+        self.pos_y_slider.set(profile["pos_y_ratio"])
         self.pos_y_slider.pack(fill="x", pady=5)
         
         ctk.CTkLabel(position_tab, text="Date Vertical Offset (Y)", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 5))
         self.date_y_offset_slider = ctk.CTkSlider(position_tab, from_=-1.0, to=1.0, command=self.on_date_y_offset_changed)
-        self.date_y_offset_slider.set(self.config_data.get("date_y_offset_ratio", -0.074))
+        self.date_y_offset_slider.set(profile.get("date_y_offset_ratio", -0.074))
         self.date_y_offset_slider.pack(fill="x", pady=5)
         
         # --- GALLERY TAB ---
@@ -410,7 +558,25 @@ class DepthClockGUI(ctk.CTk):
         right_panel.pack(side="right", fill="both", expand=True, padx=15, pady=15)
         
         preview_title = ctk.CTkLabel(right_panel, text="3D Depth Preview", font=("Segoe UI", 16, "bold"))
-        preview_title.pack(anchor="w", padx=15, pady=(15, 5))
+        preview_title.pack(anchor="w", padx=15, pady=(12, 4))
+
+        # Monitor Switcher Strip
+        self.monitor_strip_frame = ctk.CTkFrame(right_panel, fg_color="transparent")
+        self.monitor_strip_frame.pack(fill="x", padx=15, pady=(0, 4))
+        ctk.CTkLabel(self.monitor_strip_frame, text="Display:", font=("Segoe UI", 12, "bold")).pack(side="left", padx=(0, 8))
+        self.monitor_buttons = {}
+        for mon in self.monitors:
+            btn = ctk.CTkButton(
+                self.monitor_strip_frame,
+                text=mon.display_label,
+                height=28,
+                border_width=1,
+                fg_color="transparent",
+                text_color=("gray10", "#DCE4EE"),
+                command=lambda mid=mon.device_id: self.select_monitor(mid)
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self.monitor_buttons[mon.device_id] = btn
         
         # Drag to position instruction
         drag_hint = ctk.CTkLabel(right_panel, text="💡 Tip: Click and drag anywhere on the screen below to position the clock!", font=("Segoe UI", 12, "italic"), text_color="#3498db")
@@ -435,21 +601,21 @@ class DepthClockGUI(ctk.CTk):
         sys_options_frame.pack(fill="x", padx=15, pady=5)
         
         self.format_switch = ctk.CTkSwitch(sys_options_frame, text="24-Hour Format", command=self.on_format_changed)
-        if self.config_data["format_24h"]:
+        if profile["format_24h"]:
             self.format_switch.select()
         else:
             self.format_switch.deselect()
         self.format_switch.grid(row=0, column=0, sticky="w", padx=10, pady=4)
         
         self.date_switch = ctk.CTkSwitch(sys_options_frame, text="Show Date", command=self.on_date_changed)
-        if self.config_data.get("show_date", True):
+        if profile.get("show_date", True):
             self.date_switch.select()
         else:
             self.date_switch.deselect()
         self.date_switch.grid(row=0, column=1, sticky="w", padx=10, pady=4)
         
         self.auto_color_switch = ctk.CTkSwitch(sys_options_frame, text="Auto Color Matching", command=self.on_auto_color_changed)
-        if self.config_data.get("auto_color", False):
+        if profile.get("auto_color", False):
             self.auto_color_switch.select()
         else:
             self.auto_color_switch.deselect()
@@ -499,6 +665,32 @@ class DepthClockGUI(ctk.CTk):
         )
         self.change_mode_dropdown.set(self.config_data.get("change_mode", "Online Curated"))
         self.change_mode_dropdown.pack(side="left")
+
+        # Row 3: Multi-Monitor Arrangement and Fullscreen Pause Policy
+        display_opts_frame = ctk.CTkFrame(sys_options_frame, fg_color="transparent")
+        display_opts_frame.grid(row=3, column=0, columnspan=3, sticky="we", padx=10, pady=(4, 2))
+
+        ctk.CTkLabel(display_opts_frame, text="Arrangement:", font=("Segoe UI", 12)).pack(side="left", padx=(0, 6))
+        self.arrangement_dropdown = ctk.CTkComboBox(
+            display_opts_frame,
+            width=135,
+            values=[ARRANGEMENT_LABELS[ARRANGEMENT_PER], ARRANGEMENT_LABELS[ARRANGEMENT_SPAN], ARRANGEMENT_LABELS[ARRANGEMENT_DUPLICATE]],
+            command=self.on_arrangement_changed
+        )
+        saved_arr = self.config_data.get("arrangement", ARRANGEMENT_PER)
+        self.arrangement_dropdown.set(ARRANGEMENT_LABELS.get(saved_arr, "Per Display"))
+        self.arrangement_dropdown.pack(side="left", padx=(0, 16))
+
+        ctk.CTkLabel(display_opts_frame, text="Fullscreen Pause:", font=("Segoe UI", 12)).pack(side="left", padx=(0, 6))
+        self.pause_policy_dropdown = ctk.CTkComboBox(
+            display_opts_frame,
+            width=135,
+            values=[PAUSE_POLICY_LABELS[PAUSE_PER_DISPLAY], PAUSE_POLICY_LABELS[PAUSE_ALL]],
+            command=self.on_pause_policy_changed
+        )
+        saved_pause = self.config_data.get("pause_policy", PAUSE_PER_DISPLAY)
+        self.pause_policy_dropdown.set(PAUSE_POLICY_LABELS.get(saved_pause, "Per Display"))
+        self.pause_policy_dropdown.pack(side="left")
         
         # Action Buttons frame placed right below the System Options
         action_btn_frame = ctk.CTkFrame(right_panel, fg_color="transparent")
@@ -589,9 +781,10 @@ class DepthClockGUI(ctk.CTk):
             self.set_status("Gallery files missing.")
             return
             
+        profile = self.get_active_profile()
         self.wallpaper_path = wp_path
-        self.config_data["wallpaper_path"] = wp_path
-        self.config_data["depth_map_path"] = depth_path
+        profile["wallpaper_path"] = wp_path
+        profile["depth_map_path"] = depth_path
         self.save_config()
         
         try:
@@ -622,8 +815,9 @@ class DepthClockGUI(ctk.CTk):
         rx = float(x / self.preview_canvas_w)
         ry = float(y / self.preview_canvas_h)
         
-        self.config_data["pos_x_ratio"] = rx
-        self.config_data["pos_y_ratio"] = ry
+        profile = self.get_active_profile()
+        profile["pos_x_ratio"] = rx
+        profile["pos_y_ratio"] = ry
         
         self.pos_x_slider.set(rx)
         self.pos_y_slider.set(ry)
@@ -637,39 +831,45 @@ class DepthClockGUI(ctk.CTk):
             filetypes=[("Image Files", "*.jpg *.jpeg *.png *.bmp")]
         )
         if file_path:
+            profile = self.get_active_profile()
             self.wallpaper_path = file_path
-            self.config_data["wallpaper_path"] = file_path
+            profile["wallpaper_path"] = file_path
             self.save_config()
             self.process_wallpaper(file_path)
             
     def fetch_random_wallpaper(self):
         source_selection = self.wp_source_dropdown.get()
+        target_mon_id = self.selected_monitor_id
+        target_w, target_h = self._get_active_target_dimensions()
         self.set_status(f"Fetching online wallpaper...")
         self.enable_controls(False)
         self.info_lbl.configure(text=f"Downloading high resolution photo ({source_selection})...")
         
         def run_fetch():
             try:
-                url = get_wallpaper_url(source_selection, self.screen_w, self.screen_h)
+                url = get_wallpaper_url(source_selection, target_w, target_h)
                 
                 headers = {'User-Agent': 'Mozilla/5.0'}
                 req = urllib.request.Request(url, headers=headers)
                 
+                os.makedirs(APP_DIR, exist_ok=True)
+                mon_wp_path = os.path.join(APP_DIR, f"random_wallpaper_{monitor_id_hash(target_mon_id)}.jpg")
                 with urllib.request.urlopen(req) as response:
-                    with open(RANDOM_WP_PATH, 'wb') as out_file:
+                    with open(mon_wp_path, 'wb') as out_file:
                         out_file.write(response.read())
                         
-                self.wallpaper_path = RANDOM_WP_PATH
-                self.config_data["wallpaper_path"] = RANDOM_WP_PATH
+                profile = ensure_monitor_profile(self.config_data, target_mon_id)
+                self.wallpaper_path = mon_wp_path
+                profile["wallpaper_path"] = mon_wp_path
                 self.save_config()
                 
-                self.process_wallpaper(RANDOM_WP_PATH)
+                self.process_wallpaper(mon_wp_path, monitor_id=target_mon_id)
             except Exception as e:
                 self.after(0, lambda: self.info_lbl.configure(text=f"Download Error: {e}"))
                 self.after(0, lambda: self.set_status("Failed to fetch wallpaper."))
                 self.after(0, lambda: self.enable_controls(True))
                 
-        threading.Thread(run_fetch, daemon=True).start()
+        threading.Thread(target=run_fetch, daemon=True).start()
         
     def apply_auto_layout(self):
         """
@@ -679,30 +879,33 @@ class DepthClockGUI(ctk.CTk):
         - WCAG contrast-calculated text color (White vs Dark Charcoal)
         - Proportional font size
         """
-        if not self.wallpaper_path or not os.path.exists(self.wallpaper_path):
+        profile = self.get_active_profile()
+        wp_path = profile.get("wallpaper_path", "") or self.wallpaper_path
+        if not wp_path or not os.path.exists(wp_path):
             self.set_status("No wallpaper loaded.")
             return
             
-        depth_map_path = self.config_data.get("depth_map_path", "")
+        depth_map_path = profile.get("depth_map_path", "")
         if not depth_map_path or not os.path.exists(depth_map_path):
             self.set_status("Depth map not available yet.")
             return
             
         try:
             self.set_status("AI analyzing composition & overlap...")
-            wp_img = Image.open(self.wallpaper_path)
+            wp_img = Image.open(wp_path)
             dp_img = Image.open(depth_map_path)
             
-            opt = auto_optimize_depth_clock(wp_img, dp_img, self.screen_w, self.screen_h)
+            target_w, target_h = self._get_active_target_dimensions()
+            opt = auto_optimize_depth_clock(wp_img, dp_img, target_w, target_h)
             
-            # Apply to config
-            self.config_data["threshold"] = opt["threshold"]
-            self.config_data["pos_x_ratio"] = opt["pos_x_ratio"]
-            self.config_data["pos_y_ratio"] = opt["pos_y_ratio"]
-            self.config_data["color"] = opt["color"]
-            self.config_data["font_size"] = opt["font_size"]
-            self.config_data["blur_radius"] = opt["blur_radius"]
-            self.config_data["transition_width"] = opt["transition_width"]
+            # Apply to active monitor profile
+            profile["threshold"] = opt["threshold"]
+            profile["pos_x_ratio"] = opt["pos_x_ratio"]
+            profile["pos_y_ratio"] = opt["pos_y_ratio"]
+            profile["color"] = opt["color"]
+            profile["font_size"] = opt["font_size"]
+            profile["blur_radius"] = opt["blur_radius"]
+            profile["transition_width"] = opt["transition_width"]
             self.save_config()
             
             # Update GUI controls
@@ -728,50 +931,53 @@ class DepthClockGUI(ctk.CTk):
             self.set_status(f"Auto-Fit failed: {e}")
 
     def randomize_styles(self):
+        profile = self.get_active_profile()
         color_pool = PREMIUM_COLORS
         if hasattr(self, 'extracted_colors') and self.extracted_colors:
             color_pool = PREMIUM_COLORS + self.extracted_colors
             
         color = random.choice(color_pool)
-        self.config_data["color"] = color
+        profile["color"] = color
         
         font_pool = getattr(self, "available_fonts", ["Segoe UI", "Arial", "Impact", "Georgia", "Courier New"])
         font = random.choice(font_pool)
         self.font_combobox.set(font)
-        self.config_data["font_family"] = font
+        profile["font_family"] = font
         
         size = random.randint(90, 250)
         self.font_size_slider.set(size)
         self.font_size_val_lbl.configure(text=f"{size} px")
-        self.config_data["font_size"] = size
+        profile["font_size"] = size
         
         pos_x_ratio = random.uniform(0.2, 0.8)
         pos_y_ratio = random.uniform(0.25, 0.75)
         self.pos_x_slider.set(pos_x_ratio)
         self.pos_y_slider.set(pos_y_ratio)
-        self.config_data["pos_x_ratio"] = pos_x_ratio
-        self.config_data["pos_y_ratio"] = pos_y_ratio
+        profile["pos_x_ratio"] = pos_x_ratio
+        profile["pos_y_ratio"] = pos_y_ratio
         
         thresh = random.randint(80, 180)
         self.threshold_slider.set(thresh)
         self.threshold_val_lbl.configure(text=f"Value: {thresh}")
-        self.config_data["threshold"] = thresh
+        profile["threshold"] = thresh
         
         blur = random.randint(1, 5)
         self.blur_slider.set(blur)
         self.blur_val_lbl.configure(text=f"Radius: {blur}px")
-        self.config_data["blur_radius"] = blur
+        profile["blur_radius"] = blur
         
         trans = random.randint(5, 25)
         self.transition_slider.set(trans)
         self.transition_val_lbl.configure(text=f"Width: {trans}px")
-        self.config_data["transition_width"] = trans
+        profile["transition_width"] = trans
         
         self.save_config()
         self.update_preview()
         
-    def process_wallpaper(self, img_path):
-        cutout_mode = self.config_data.get("cutout_mode", "Gradient Depth (MiDaS)")
+    def process_wallpaper(self, img_path, monitor_id=None):
+        target_mon_id = monitor_id or self.selected_monitor_id
+        profile = ensure_monitor_profile(self.config_data, target_mon_id)
+        cutout_mode = profile.get("cutout_mode", "Gradient Depth (MiDaS)")
         self.set_status(f"Analyzing {cutout_mode}...")
         self.info_lbl.configure(text=f"Processing AI mask for {cutout_mode}...")
         self.enable_controls(False)
@@ -793,10 +999,11 @@ class DepthClockGUI(ctk.CTk):
                     self.after(0, lambda: self.set_status("Running MiDaS depth engine..."))
                     mask_data = self.engine.compute_depth(img_path)
                     
-                full_depth_path = os.path.join(APP_DIR, "wallpaper_depth.png")
+                os.makedirs(APP_DIR, exist_ok=True)
+                full_depth_path = os.path.join(APP_DIR, f"wallpaper_depth_{monitor_id_hash(target_mon_id)}.png")
                 Image.fromarray(mask_data).save(full_depth_path)
                 
-                self.config_data["depth_map_path"] = full_depth_path
+                profile["depth_map_path"] = full_depth_path
                 self.save_config()
                 
                 # Copy wallpaper and depth to local gallery folder for historical caching
@@ -811,10 +1018,10 @@ class DepthClockGUI(ctk.CTk):
                 wp_raw = Image.open(img_path).convert("RGBA")
                 mask_raw = Image.fromarray(mask_data).convert("L")
                 
-                self.raw_wp_image = resize_to_fill(wp_raw, self.preview_canvas_w, self.preview_canvas_h)
-                self.raw_depth_image = resize_to_fill(mask_raw, self.preview_canvas_w, self.preview_canvas_h)
-                
-                self.extracted_colors = get_dominant_colors(img_path, num_colors=5)
+                if target_mon_id == self.selected_monitor_id:
+                    self.raw_wp_image = resize_to_fill(wp_raw, self.preview_canvas_w, self.preview_canvas_h)
+                    self.raw_depth_image = resize_to_fill(mask_raw, self.preview_canvas_w, self.preview_canvas_h)
+                    self.extracted_colors = get_dominant_colors(img_path, num_colors=5)
                 
                 self.after(0, self.on_processing_complete)
             except Exception as e:
@@ -867,6 +1074,7 @@ class DepthClockGUI(ctk.CTk):
         if self.raw_wp_image is None or self.raw_depth_image is None:
             return
             
+        profile = self.get_active_profile()
         threshold = int(self.threshold_slider.get())
         blur_radius = int(self.blur_slider.get())
         
@@ -876,21 +1084,21 @@ class DepthClockGUI(ctk.CTk):
         self.bg_photo_ref = bg_photo
         
         font_family = self.font_combobox.get()
-        scale_factor = self.preview_canvas_w / self.screen_w
-        preview_font_size = max(10, int(self.config_data["font_size"] * scale_factor))
+        scale_factor = self.preview_canvas_w / max(1, self.screen_w)
+        preview_font_size = max(10, int(profile["font_size"] * scale_factor))
         
-        preview_x = int(self.preview_canvas_w * self.config_data["pos_x_ratio"])
-        preview_y = int(self.preview_canvas_h * self.config_data["pos_y_ratio"])
+        preview_x = int(self.preview_canvas_w * profile["pos_x_ratio"])
+        preview_y = int(self.preview_canvas_h * profile["pos_y_ratio"])
         
-        time_str = time.strftime("%H:%M" if self.config_data["format_24h"] else "%I:%M %p")
-        if time_str.startswith("0") and not self.config_data["format_24h"]:
+        time_str = time.strftime("%H:%M" if profile["format_24h"] else "%I:%M %p")
+        if time_str.startswith("0") and not profile["format_24h"]:
             time_str = time_str[1:]
             
-        if self.config_data.get("show_date", True):
-            date_str = time.strftime(self.config_data.get("date_format", "%a, %b %d"))
+        if profile.get("show_date", True):
+            date_str = time.strftime(profile.get("date_format", "%a, %b %d"))
             preview_date_size = max(8, int(preview_font_size * 0.3))
             
-            preview_date_offset = int(self.preview_canvas_h * self.config_data.get("date_y_offset_ratio", -0.074))
+            preview_date_offset = int(self.preview_canvas_h * profile.get("date_y_offset_ratio", -0.074))
             date_y = preview_y + preview_date_offset
             
             self.preview_canvas.create_text(
@@ -898,7 +1106,7 @@ class DepthClockGUI(ctk.CTk):
                 date_y, 
                 text=date_str, 
                 font=(font_family, -preview_date_size, "bold"),
-                fill=self.config_data["color"], 
+                fill=profile["color"], 
                 anchor="center"
             )
             
@@ -907,12 +1115,12 @@ class DepthClockGUI(ctk.CTk):
             preview_y, 
             text=time_str, 
             font=(font_family, -preview_font_size, "bold"),
-            fill=self.config_data["color"], 
+            fill=profile["color"], 
             anchor="center"
         )
         
         depth_np = np.array(self.raw_depth_image, dtype=np.float32)
-        w = max(1, int(self.config_data.get("transition_width", 10)))
+        w = max(1, int(profile.get("transition_width", 10)))
         t = (depth_np - (threshold - w)) / (2 * w)
         t = np.clip(t, 0.0, 1.0)
         
@@ -930,61 +1138,62 @@ class DepthClockGUI(ctk.CTk):
         self.fg_photo_ref = fg_photo
         
     def on_threshold_changed(self, value):
-        self.config_data["threshold"] = int(value)
+        self.get_active_profile()["threshold"] = int(value)
         self.threshold_val_lbl.configure(text=f"Value: {int(value)}")
         self.save_config()
         self.update_preview()
         
     def on_blur_changed(self, value):
-        self.config_data["blur_radius"] = int(value)
+        self.get_active_profile()["blur_radius"] = int(value)
         self.blur_val_lbl.configure(text=f"Radius: {int(value)}px")
         self.save_config()
         self.update_preview()
         
     def on_transition_changed(self, value):
-        self.config_data["transition_width"] = int(value)
+        self.get_active_profile()["transition_width"] = int(value)
         self.transition_val_lbl.configure(text=f"Width: {int(value)}px")
         self.save_config()
         self.update_preview()
         
     def on_font_changed(self, value):
-        self.config_data["font_family"] = value
+        self.get_active_profile()["font_family"] = value
         self.save_config()
         self.update_preview()
         
     def on_size_changed(self, value):
-        self.config_data["font_size"] = int(value)
+        self.get_active_profile()["font_size"] = int(value)
         self.font_size_val_lbl.configure(text=f"{int(value)} px")
         self.save_config()
         self.update_preview()
         
     def on_color_selected(self, color):
-        self.config_data["color"] = color
+        self.get_active_profile()["color"] = color
         self.save_config()
         self.update_preview()
         
     def on_format_changed(self):
-        self.config_data["format_24h"] = self.format_switch.get()
+        self.get_active_profile()["format_24h"] = bool(self.format_switch.get())
         self.save_config()
         self.update_preview()
         
     def on_date_changed(self):
-        self.config_data["show_date"] = self.date_switch.get()
+        self.get_active_profile()["show_date"] = bool(self.date_switch.get())
         self.save_config()
         self.update_preview()
         
     def on_sync_lockscreen_changed(self):
-        self.config_data["sync_lockscreen"] = self.sync_lockscreen_switch.get()
+        self.config_data["sync_lockscreen"] = bool(self.sync_lockscreen_switch.get())
         self.save_config()
         
     def on_startup_changed(self):
         self.set_startup(self.startup_switch.get())
         
     def on_auto_color_changed(self):
-        self.config_data["auto_color"] = self.auto_color_switch.get()
+        profile = self.get_active_profile()
+        profile["auto_color"] = bool(self.auto_color_switch.get())
         self.save_config()
-        if self.config_data["auto_color"] and hasattr(self, 'extracted_colors') and self.extracted_colors:
-            self.config_data["color"] = self.extracted_colors[0]
+        if profile["auto_color"] and hasattr(self, 'extracted_colors') and self.extracted_colors:
+            profile["color"] = self.extracted_colors[0]
             self.save_config()
             self.update_preview()
             
@@ -1003,34 +1212,50 @@ class DepthClockGUI(ctk.CTk):
     def on_change_mode_changed(self, choice):
         self.config_data["change_mode"] = choice
         self.save_config()
+
+    def on_arrangement_changed(self, choice):
+        arrangement = LABEL_TO_ARRANGEMENT.get(choice, ARRANGEMENT_PER)
+        self.config_data["arrangement"] = arrangement
+        self.save_config()
+        self._resize_preview_canvas_for_active_target()
+        self._reload_preview_images_for_active_profile()
+
+    def on_pause_policy_changed(self, choice):
+        policy = LABEL_TO_PAUSE_POLICY.get(choice, PAUSE_PER_DISPLAY)
+        self.config_data["pause_policy"] = policy
+        self.save_config()
             
     def on_cutout_mode_changed(self, value):
-        self.config_data["cutout_mode"] = value
+        profile = self.get_active_profile()
+        profile["cutout_mode"] = value
         self.save_config()
-        if self.wallpaper_path and os.path.exists(self.wallpaper_path):
-            self.process_wallpaper(self.wallpaper_path)
+        wp_path = profile.get("wallpaper_path", "")
+        if wp_path and os.path.exists(wp_path):
+            self.process_wallpaper(wp_path)
         
     def on_pos_x_changed(self, value):
-        self.config_data["pos_x_ratio"] = float(value)
+        self.get_active_profile()["pos_x_ratio"] = float(value)
         self.save_config()
         self.update_preview()
         
     def on_pos_y_changed(self, value):
-        self.config_data["pos_y_ratio"] = float(value)
+        self.get_active_profile()["pos_y_ratio"] = float(value)
         self.save_config()
         self.update_preview()
         
     def on_date_y_offset_changed(self, value):
-        self.config_data["date_y_offset_ratio"] = float(value)
+        self.get_active_profile()["date_y_offset_ratio"] = float(value)
         self.save_config()
         self.update_preview()
         
     def export_depthpkg(self):
-        if not self.wallpaper_path or not os.path.exists(self.wallpaper_path):
+        profile = self.get_active_profile()
+        wp_path = profile.get("wallpaper_path", "") or self.wallpaper_path
+        if not wp_path or not os.path.exists(wp_path):
             self.set_status("No wallpaper loaded to export.")
             return
             
-        depth_map_path = self.config_data.get("depth_map_path", "")
+        depth_map_path = profile.get("depth_map_path", "")
         if not depth_map_path or not os.path.exists(depth_map_path):
             self.set_status("No depth map generated to export.")
             return
@@ -1046,10 +1271,10 @@ class DepthClockGUI(ctk.CTk):
         try:
             self.set_status("Exporting package...")
             with zipfile.ZipFile(file_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                zipf.write(self.wallpaper_path, "wallpaper.png")
+                zipf.write(wp_path, "wallpaper.png")
                 zipf.write(depth_map_path, "depth_map.png")
                 
-                clean_config = self.config_data.copy()
+                clean_config = profile.copy()
                 clean_config["wallpaper_path"] = "wallpaper.png"
                 clean_config["depth_map_path"] = "depth_map.png"
                 
@@ -1070,73 +1295,33 @@ class DepthClockGUI(ctk.CTk):
             self.set_status("Importing package...")
             os.makedirs(APP_DIR, exist_ok=True)
             
-            target_wallpaper = os.path.join(APP_DIR, "wallpaper.png")
-            target_depth_map = os.path.join(APP_DIR, "wallpaper_depth.png")
+            mon_hash = monitor_id_hash(self.selected_monitor_id)
+            target_wallpaper = os.path.join(APP_DIR, f"wallpaper_{mon_hash}.png")
+            target_depth_map = os.path.join(APP_DIR, f"wallpaper_depth_{mon_hash}.png")
             
             with zipfile.ZipFile(file_path, 'r') as zipf:
-                zipf.extract("wallpaper.png", APP_DIR)
-                zipf.extract("depth_map.png", APP_DIR)
+                with open(target_wallpaper, "wb") as f_wp:
+                    f_wp.write(zipf.read("wallpaper.png"))
+                with open(target_depth_map, "wb") as f_dp:
+                    f_dp.write(zipf.read("depth_map.png"))
                 config_content = zipf.read("config.json").decode("utf-8")
                 
-            extracted_depth = os.path.join(APP_DIR, "depth_map.png")
-            if os.path.exists(extracted_depth):
-                if os.path.exists(target_depth_map):
-                    os.remove(target_depth_map)
-                os.rename(extracted_depth, target_depth_map)
-                
             imported_config = json.loads(config_content)
+            profile = self.get_active_profile()
+            for k in profile.keys():
+                if k in imported_config:
+                    profile[k] = imported_config[k]
+            profile["wallpaper_path"] = target_wallpaper
+            profile["depth_map_path"] = target_depth_map
             
-            imported_config["wallpaper_path"] = target_wallpaper
-            imported_config["depth_map_path"] = target_depth_map
-            
-            self.config_data.update(imported_config)
             self.save_config()
-            
             self.wallpaper_path = target_wallpaper
             
             self.raw_wp_image = resize_to_fill(Image.open(target_wallpaper).convert("RGBA"), self.preview_canvas_w, self.preview_canvas_h)
             self.raw_depth_image = resize_to_fill(Image.open(target_depth_map).convert("L"), self.preview_canvas_w, self.preview_canvas_h)
             self.extracted_colors = get_dominant_colors(target_wallpaper, num_colors=5)
             
-            self.threshold_slider.set(self.config_data["threshold"])
-            self.threshold_val_lbl.configure(text=f"Value: {self.config_data['threshold']}")
-            
-            self.blur_slider.set(self.config_data["blur_radius"])
-            self.blur_val_lbl.configure(text=f"Radius: {self.config_data['blur_radius']}px")
-            
-            self.transition_slider.set(self.config_data.get("transition_width", 10))
-            self.transition_val_lbl.configure(text=f"Width: {self.config_data.get('transition_width', 10)}px")
-            
-            self.font_combobox.set(self.config_data["font_family"])
-            
-            self.font_size_slider.set(self.config_data["font_size"])
-            self.font_size_val_lbl.configure(text=f"{self.config_data['font_size']} px")
-            
-            self.cutout_mode_dropdown.set(self.config_data.get("cutout_mode", "Gradient Depth (MiDaS)"))
-            
-            if self.config_data["format_24h"]:
-                self.format_switch.select()
-            else:
-                self.format_switch.deselect()
-                
-            if self.config_data.get("show_date", True):
-                self.date_switch.select()
-            else:
-                self.date_switch.deselect()
-                
-            if self.config_data.get("sync_lockscreen", False):
-                self.sync_lockscreen_switch.select()
-            else:
-                self.sync_lockscreen_switch.deselect()
-                
-            if self.config_data.get("auto_color", False):
-                self.auto_color_switch.select()
-            else:
-                self.auto_color_switch.deselect()
-                
-            self.pos_x_slider.set(self.config_data["pos_x_ratio"])
-            self.pos_y_slider.set(self.config_data["pos_y_ratio"])
-            self.date_y_offset_slider.set(self.config_data.get("date_y_offset_ratio", -0.074))
+            self._sync_controls_from_profile()
             
             # Copy imported package items directly to history gallery
             h = get_file_hash(target_wallpaper)
@@ -1154,7 +1339,9 @@ class DepthClockGUI(ctk.CTk):
             self.set_status(f"Import failed: {e}")
             
     def save_standalone_wallpaper(self):
-        if not self.wallpaper_path or not os.path.exists(self.wallpaper_path):
+        profile = self.get_active_profile()
+        wp_path = profile.get("wallpaper_path", "") or self.wallpaper_path
+        if not wp_path or not os.path.exists(wp_path):
             self.set_status("No wallpaper loaded to save.")
             return
             
@@ -1172,18 +1359,19 @@ class DepthClockGUI(ctk.CTk):
             threshold = int(self.threshold_slider.get())
             blur_radius = int(self.blur_slider.get())
             transition_width = int(self.transition_slider.get())
-            depth_map_path = self.config_data.get("depth_map_path", "")
+            depth_map_path = profile.get("depth_map_path", "")
+            target_w, target_h = self._get_active_target_dimensions()
             
-            wp_raw = Image.open(self.wallpaper_path).convert("RGBA")
-            wp_img = resize_to_fill(wp_raw, self.screen_w, self.screen_h)
+            wp_raw = Image.open(wp_path).convert("RGBA")
+            wp_img = resize_to_fill(wp_raw, target_w, target_h)
             
             # COMPOSITING WITHOUT THE CLOCK AND DATE TEXT LAYERS
-            if os.path.exists(depth_map_path):
+            if depth_map_path and os.path.exists(depth_map_path):
                 depth_raw = Image.open(depth_map_path).convert("L")
-                depth_img = resize_to_fill(depth_raw, self.screen_w, self.screen_h)
+                depth_img = resize_to_fill(depth_raw, target_w, target_h)
                 
                 depth_np = np.array(depth_img, dtype=np.float32)
-                t = (depth_np - (threshold - transition_width)) / (2 * transition_width)
+                t = (depth_np - (threshold - transition_width)) / (2 * max(1, transition_width))
                 t = np.clip(t, 0.0, 1.0)
                 
                 alpha_np = (255 * (3 * t**2 - 2 * t**3)).astype(np.uint8)

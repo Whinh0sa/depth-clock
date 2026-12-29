@@ -18,6 +18,16 @@ except Exception:
     except Exception:
         pass
 
+from monitor_manager import (
+    ARRANGEMENT_DUPLICATE,
+    ARRANGEMENT_PER,
+    ARRANGEMENT_SPAN,
+    DesktopWallpaperManager,
+    get_monitor_profile,
+    get_virtual_bounds,
+    migrate_config,
+)
+
 APP_DIR = os.path.join(os.path.expanduser("~"), ".depthclock")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 
@@ -80,53 +90,52 @@ def get_desktop_worker_w():
     return worker_w
 
 class DesktopRenderer:
-    def __init__(self, run_in_worker_w=True):
+    def __init__(self, run_in_worker_w=True, wallpaper_manager=None):
         self.run_in_worker_w = run_in_worker_w
+        self._owns_manager = wallpaper_manager is None
+        self.wallpaper_manager = wallpaper_manager if wallpaper_manager is not None else DesktopWallpaperManager()
+
+        self.monitors = self.wallpaper_manager.get_monitors()
+        self.primary_monitor = self.wallpaper_manager.get_primary_monitor(self.monitors)
+        self.virtual_left, self.virtual_top, self.virtual_width, self.virtual_height = get_virtual_bounds(self.monitors)
+
+        # Retain primary dimensions for backward compatibility
+        self.screen_width = self.primary_monitor.width
+        self.screen_height = self.primary_monitor.height
+
         self.root = tk.Tk()
         self.root.title("Depth Clock Desktop Window")
-        
-        # Make borderless
+
+        # Make borderless and span the entire virtual desktop
         self.root.overrideredirect(True)
-        
-        # Get primary screen dimensions (DPI aware now)
-        self.screen_width = win32api.GetSystemMetrics(0)
-        self.screen_height = win32api.GetSystemMetrics(1)
-        self.root.geometry(f"{self.screen_width}x{self.screen_height}+0+0")
-        
-        # Create canvas
-        self.canvas = tk.Canvas(
-            self.root, 
-            width=self.screen_width, 
-            height=self.screen_height, 
-            bd=0, 
-            highlightthickness=0, 
-            bg="black"
+        self.root.configure(bg="black")
+        self.root.geometry(
+            f"{self.virtual_width}x{self.virtual_height}{self.virtual_left:+d}{self.virtual_top:+d}"
         )
-        self.canvas.pack(fill="both", expand=True)
-        
-        # State variables
-        self.bg_photo = None
-        self.fg_photo = None
-        self.clock_item = None
-        self.bg_item = None
-        self.fg_item = None
-        
+
+        # Create one canvas region per active monitor placed at its RECT relative to virtual origin
+        self.monitor_surfaces = {}
+        self._build_monitor_surfaces()
+
+        # Optional spanned canvas used when arrangement == "span"
+        self.span_surface = None
+
         # Set up Win32 window properties
         self.root.update() # Force window creation to get valid HWND
         self.hwnd = self.root.winfo_id()
-        
+
         if self.run_in_worker_w:
             parent_hwnd = get_desktop_worker_w()
             win32gui.SetParent(self.hwnd, parent_hwnd)
-            
+
             # Apply WS_CHILD style and remove WS_POPUP so it behaves correctly as a desktop child
             style = win32gui.GetWindowLong(self.hwnd, win32con.GWL_STYLE)
             style = (style & ~win32con.WS_POPUP) | win32con.WS_CHILD
             win32gui.SetWindowLong(self.hwnd, win32con.GWL_STYLE, style)
-            
-            # Position it at 0, 0 inside the WorkerW parent
+
+            # Position at (0, 0) inside WorkerW covering the full virtual desktop
             win32gui.SetWindowPos(
-                self.hwnd, 0, 0, 0, self.screen_width, self.screen_height,
+                self.hwnd, 0, 0, 0, self.virtual_width, self.virtual_height,
                 win32con.SWP_NOZORDER | win32con.SWP_SHOWWINDOW
             )
         else:
@@ -134,113 +143,209 @@ class DesktopRenderer:
             style = win32gui.GetWindowLong(self.hwnd, win32con.GWL_EXSTYLE)
             style |= win32con.WS_EX_TRANSPARENT | win32con.WS_EX_LAYERED
             win32gui.SetWindowLong(self.hwnd, win32con.GWL_EXSTYLE, style)
-            # Make it top-most
+            # Make it top-most covering the virtual desktop
             win32gui.SetWindowPos(
-                self.hwnd, 
-                win32con.HWND_TOPMOST, 
-                0, 0, 
-                self.screen_width, 
-                self.screen_height, 
+                self.hwnd,
+                win32con.HWND_TOPMOST,
+                self.virtual_left,
+                self.virtual_top,
+                self.virtual_width,
+                self.virtual_height,
                 win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW
             )
-            
+
         self.load_config_and_render()
         self.update_clock()
-        
-    def load_config_and_render(self):
-        if not os.path.exists(CONFIG_PATH):
+
+    def _build_monitor_surfaces(self):
+        for mon in self.monitors:
+            rel_x = mon.left - self.virtual_left
+            rel_y = mon.top - self.virtual_top
+            canvas = tk.Canvas(
+                self.root,
+                width=mon.width,
+                height=mon.height,
+                bd=0,
+                highlightthickness=0,
+                bg="black"
+            )
+            canvas.place(x=rel_x, y=rel_y, width=mon.width, height=mon.height)
+            self.monitor_surfaces[mon.device_id] = {
+                "monitor": mon,
+                "canvas": canvas,
+                "rel_x": rel_x,
+                "rel_y": rel_y,
+                "bg_photo": None,
+                "fg_photo": None,
+                "bg_item": None,
+                "fg_item": None,
+                "clock_item": None,
+                "time_format": "%H:%M",
+                "format_24h": True,
+            }
+
+    def _ensure_span_surface(self):
+        if self.span_surface is None:
+            canvas = tk.Canvas(
+                self.root,
+                width=self.virtual_width,
+                height=self.virtual_height,
+                bd=0,
+                highlightthickness=0,
+                bg="black"
+            )
+            self.span_surface = {
+                "canvas": canvas,
+                "bg_photo": None,
+                "fg_photo": None,
+                "bg_item": None,
+                "fg_item": None,
+                "clock_item": None,
+                "time_format": "%H:%M",
+                "format_24h": True,
+            }
+        self.span_surface["canvas"].place(x=0, y=0, width=self.virtual_width, height=self.virtual_height)
+        return self.span_surface
+
+    def _render_surface(self, surface, profile, target_w, target_h):
+        wallpaper_path = profile.get("wallpaper_path", "")
+        depth_map_path = profile.get("depth_map_path", "")
+        threshold = profile.get("threshold", 128)
+        blur_radius = profile.get("blur_radius", 2)
+
+        clock_font = profile.get("font_family", "Outfit")
+        clock_size = profile.get("font_size", 90)
+        clock_color = profile.get("color", "#ffffff")
+        if "pos_x_ratio" in profile:
+            clock_x = int(target_w * profile.get("pos_x_ratio", 0.5))
+        else:
+            clock_x = int(profile.get("pos_x", target_w / 2))
+        if "pos_y_ratio" in profile:
+            clock_y = int(target_h * profile.get("pos_y_ratio", 0.3))
+        else:
+            clock_y = int(profile.get("pos_y", target_h / 3))
+
+        format_24h = profile.get("format_24h", True)
+        surface["format_24h"] = format_24h
+        surface["time_format"] = "%H:%M" if format_24h else "%I:%M %p"
+
+        if not wallpaper_path or not os.path.exists(wallpaper_path):
             return
-            
-        try:
-            with open(CONFIG_PATH, "r") as f:
-                config = json.load(f)
-        except Exception as e:
-            print(f"Error loading config: {e}")
-            return
-            
-        wallpaper_path = config.get("wallpaper_path", "")
-        depth_map_path = config.get("depth_map_path", "")
-        threshold = config.get("threshold", 128)
-        blur_radius = config.get("blur_radius", 2)
-        
-        # Clock configurations
-        self.clock_font = config.get("font_family", "Outfit")
-        self.clock_size = config.get("font_size", 90)
-        self.clock_color = config.get("color", "#ffffff")
-        self.clock_x = int(config.get("pos_x", self.screen_width / 2))
-        self.clock_y = int(config.get("pos_y", self.screen_height / 3))
-        self.time_format = "%H:%M" if config.get("format_24h", True) else "%I:%M %p"
-        
-        if not os.path.exists(wallpaper_path):
-            return
-            
-        # Load and resize wallpaper to fill the screen dimensions exactly (keeping aspect ratio)
+
+        canvas = surface["canvas"]
         wp_raw = Image.open(wallpaper_path).convert("RGBA")
-        wp_img = resize_to_fill(wp_raw, self.screen_width, self.screen_height)
-        
-        self.bg_photo = ImageTk.PhotoImage(wp_img)
-        
-        # Set background image
-        if self.bg_item:
-            self.canvas.itemconfig(self.bg_item, image=self.bg_photo)
+        wp_img = resize_to_fill(wp_raw, target_w, target_h)
+        surface["bg_photo"] = ImageTk.PhotoImage(wp_img)
+
+        if surface["bg_item"]:
+            canvas.itemconfig(surface["bg_item"], image=surface["bg_photo"])
         else:
-            self.bg_item = self.canvas.create_image(0, 0, anchor="nw", image=self.bg_photo)
-            
-        # Set or create clock
-        font_tuple = (self.clock_font, -self.clock_size, "bold")
-        if self.clock_item:
-            self.canvas.coords(self.clock_item, self.clock_x, self.clock_y)
-            self.canvas.itemconfig(self.clock_item, font=font_tuple, fill=self.clock_color)
+            surface["bg_item"] = canvas.create_image(0, 0, anchor="nw", image=surface["bg_photo"])
+
+        font_tuple = (clock_font, -clock_size, "bold")
+        if surface["clock_item"]:
+            canvas.coords(surface["clock_item"], clock_x, clock_y)
+            canvas.itemconfig(surface["clock_item"], font=font_tuple, fill=clock_color)
         else:
-            self.clock_item = self.canvas.create_text(
-                self.clock_x, 
-                self.clock_y, 
-                text="", 
-                font=font_tuple, 
-                fill=self.clock_color, 
+            surface["clock_item"] = canvas.create_text(
+                clock_x,
+                clock_y,
+                text="",
+                font=font_tuple,
+                fill=clock_color,
                 anchor="center"
             )
-            
-        # Create masked foreground layer
-        if os.path.exists(depth_map_path):
+
+        if depth_map_path and os.path.exists(depth_map_path):
             depth_raw = Image.open(depth_map_path).convert("L")
-            depth_img = resize_to_fill(depth_raw, self.screen_width, self.screen_height)
-            
-            # Apply threshold to create mask
+            depth_img = resize_to_fill(depth_raw, target_w, target_h)
+
             mask = depth_img.point(lambda p: 255 if p >= threshold else 0)
             if blur_radius > 0:
                 mask = mask.filter(ImageFilter.GaussianBlur(blur_radius))
-                
+
             fg_img = wp_img.copy()
             fg_img.putalpha(mask)
-            
-            self.fg_photo = ImageTk.PhotoImage(fg_img)
-            
-            if self.fg_item:
-                self.canvas.itemconfig(self.fg_item, image=self.fg_photo)
+            surface["fg_photo"] = ImageTk.PhotoImage(fg_img)
+
+            if surface["fg_item"]:
+                canvas.itemconfig(surface["fg_item"], image=surface["fg_photo"])
             else:
-                self.fg_item = self.canvas.create_image(0, 0, anchor="nw", image=self.fg_photo)
-                
-            # Bring foreground to top
-            self.canvas.tag_raise(self.fg_item)
-            
+                surface["fg_item"] = canvas.create_image(0, 0, anchor="nw", image=surface["fg_photo"])
+
+            canvas.tag_raise(surface["fg_item"])
+
+    def load_config_and_render(self):
+        if not os.path.exists(CONFIG_PATH):
+            return
+
+        try:
+            with open(CONFIG_PATH, "r") as f:
+                raw_config = json.load(f)
+        except Exception as e:
+            print(f"Error loading config: {e}")
+            return
+
+        config = migrate_config(raw_config, primary_monitor_id=self.primary_monitor.device_id)
+        arrangement = config.get("arrangement", ARRANGEMENT_PER)
+
+        if arrangement == ARRANGEMENT_SPAN:
+            for surface in self.monitor_surfaces.values():
+                surface["canvas"].place_forget()
+            span_surface = self._ensure_span_surface()
+            primary_profile = get_monitor_profile(config, self.primary_monitor.device_id)
+            self._render_surface(span_surface, primary_profile, self.virtual_width, self.virtual_height)
+            return
+
+        if self.span_surface is not None:
+            self.span_surface["canvas"].place_forget()
+
+        primary_profile = get_monitor_profile(config, self.primary_monitor.device_id)
+        for mon_id, surface in self.monitor_surfaces.items():
+            mon = surface["monitor"]
+            surface["canvas"].place(
+                x=surface["rel_x"],
+                y=surface["rel_y"],
+                width=mon.width,
+                height=mon.height
+            )
+            if arrangement == ARRANGEMENT_DUPLICATE:
+                profile = primary_profile
+            else:
+                profile = get_monitor_profile(config, mon_id)
+            self._render_surface(surface, profile, mon.width, mon.height)
+
     def update_clock(self):
-        current_time = time.strftime(self.time_format)
-        if self.clock_item:
-            self.canvas.itemconfig(self.clock_item, text=current_time)
-            
+        surfaces = list(self.monitor_surfaces.values())
+        if self.span_surface is not None:
+            surfaces.append(self.span_surface)
+
+        for surface in surfaces:
+            if surface.get("clock_item"):
+                current_time = time.strftime(surface.get("time_format", "%H:%M"))
+                if current_time.startswith("0") and not surface.get("format_24h", True):
+                    current_time = current_time[1:]
+                surface["canvas"].itemconfig(surface["clock_item"], text=current_time)
+
         # Re-check config changes periodically (every 2 seconds)
         if hasattr(self, '_last_config_check') and time.time() - self._last_config_check > 2.0:
             self.load_config_and_render()
             self._last_config_check = time.time()
         elif not hasattr(self, '_last_config_check'):
             self._last_config_check = time.time()
-            
+
         # Update every second
         self.root.after(1000, self.update_clock)
-        
+
+    def close(self):
+        if self._owns_manager and self.wallpaper_manager is not None:
+            self.wallpaper_manager.close()
+
     def start(self):
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.close()
 
 if __name__ == "__main__":
     renderer = DesktopRenderer()

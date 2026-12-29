@@ -1,4 +1,5 @@
 import os
+import tempfile
 import urllib.request
 import numpy as np
 import hashlib
@@ -12,10 +13,18 @@ MODEL_HASH = "2d8c6cb8f415229daf1eb041024208e2608c9f98e17c81cc7c6ecb449c56fd58"
 U2NETP_HASH = "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8"
 U2NET_HASH = "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491"
 
+DOWNLOAD_TIMEOUT = 30
+DOWNLOAD_CHUNK_SIZE = 65536
+
 APP_DIR = os.path.join(os.path.expanduser("~"), ".depthclock")
 MODEL_PATH = os.path.join(APP_DIR, "model-small.onnx")
 U2NETP_PATH = os.path.join(APP_DIR, "u2netp.onnx")
 U2NET_PATH = os.path.join(APP_DIR, "u2net.onnx")
+
+
+class DownloadCancelledError(Exception):
+    """Raised internally when a model download is canceled via cancel_event."""
+
 
 def ensure_app_dir():
     if not os.path.exists(APP_DIR):
@@ -30,8 +39,19 @@ def verify_file_hash(filepath, expected_hash):
             hasher.update(chunk)
     return hasher.hexdigest() == expected_hash
 
-def download_model_file(url, target_path, name, expected_hash, progress_callback=None):
+def download_model_file(
+    url,
+    target_path,
+    name,
+    expected_hash,
+    progress_callback=None,
+    cancel_event=None,
+    timeout=DOWNLOAD_TIMEOUT,
+):
     ensure_app_dir()
+    target_dir = os.path.dirname(target_path) or APP_DIR
+    os.makedirs(target_dir, exist_ok=True)
+
     if os.path.exists(target_path):
         if verify_file_hash(target_path, expected_hash):
             return True
@@ -42,52 +62,112 @@ def download_model_file(url, target_path, name, expected_hash, progress_callback
             except Exception as e:
                 print(f"Failed to remove corrupted {name} model: {e}")
                 return False
-            
+
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+
     print(f"Downloading {name} ONNX model...")
+    tmp_path = None
     try:
-        def report(block_num, block_size, total_size):
-            read_so_far = block_num * block_size
-            if total_size > 0:
-                percent = min(100, int(read_so_far * 100 / total_size))
-                if progress_callback:
-                    progress_callback(percent)
-                else:
-                    print(f"Download progress: {percent}%", end="\r")
-            
-        urllib.request.urlretrieve(url, target_path, reporthook=report)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f"{os.path.basename(target_path)}.",
+            suffix=".tmp",
+            dir=target_dir,
+        )
+        with os.fdopen(fd, "wb") as tmp_file:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                total_size = 0
+                if getattr(response, "headers", None) is not None:
+                    content_length = response.headers.get("Content-Length")
+                    try:
+                        total_size = int(content_length) if content_length else 0
+                    except (TypeError, ValueError):
+                        total_size = 0
+
+                read_so_far = 0
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadCancelledError(f"Download canceled for {name}.")
+                    chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    tmp_file.write(chunk)
+                    read_so_far += len(chunk)
+                    if total_size > 0:
+                        percent = min(100, int(read_so_far * 100 / total_size))
+                        if progress_callback:
+                            progress_callback(percent)
+                        else:
+                            print(f"Download progress: {percent}%", end="\r")
+
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError(f"Download canceled for {name}.")
+
         print(f"\nDownload complete for {name}.")
 
-        if not verify_file_hash(target_path, expected_hash):
+        if not verify_file_hash(tmp_path, expected_hash):
             raise ValueError(f"Downloaded file for {name} failed integrity check.")
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError(f"Download canceled for {name}.")
+
+        os.replace(tmp_path, target_path)
+        tmp_path = None
         return True
     except Exception as e:
         print(f"\nError downloading {name} model: {e}")
-        if os.path.exists(target_path):
+        if tmp_path and os.path.exists(tmp_path):
             try:
-                os.remove(target_path)
-            except:
+                os.remove(tmp_path)
+            except OSError:
                 pass
         return False
 
-def download_model(progress_callback=None):
-    return download_model_file(MODEL_URL, MODEL_PATH, "MiDaS Depth", MODEL_HASH, progress_callback)
+def download_model(progress_callback=None, cancel_event=None):
+    return download_model_file(
+        MODEL_URL,
+        MODEL_PATH,
+        "MiDaS Depth",
+        MODEL_HASH,
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+    )
 
-def download_u2net(model_type="u2netp", progress_callback=None):
+def download_u2net(model_type="u2netp", progress_callback=None, cancel_event=None):
     if model_type == "u2net":
-        return download_model_file(U2NET_URL, U2NET_PATH, "U-2-Net (176MB)", U2NET_HASH, progress_callback)
+        return download_model_file(
+            U2NET_URL,
+            U2NET_PATH,
+            "U-2-Net (176MB)",
+            U2NET_HASH,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
     else:
-        return download_model_file(U2NETP_URL, U2NETP_PATH, "U-2-Netp (4.7MB)", U2NETP_HASH, progress_callback)
+        return download_model_file(
+            U2NETP_URL,
+            U2NETP_PATH,
+            "U-2-Netp (4.7MB)",
+            U2NETP_HASH,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
 
 class DepthEngine:
-    def __init__(self):
+    def __init__(self, auto_download=False):
         ensure_app_dir()
         
-        # Load MiDaS Depth session lazily or on startup
+        # Avoid starting a second unmonitored download when a caller already failed to fetch the model
         if not os.path.exists(MODEL_PATH):
-            success = download_model()
-            if not success:
-                raise RuntimeError("Failed to obtain the depth model.")
+            if auto_download:
+                success = download_model()
+                if not success:
+                    raise RuntimeError("Failed to obtain the depth model.")
+            else:
+                raise RuntimeError("Depth model file not found. Download the model before initializing DepthEngine.")
         
         import onnxruntime as ort
         self.session = ort.InferenceSession(MODEL_PATH, providers=['CPUExecutionProvider'])
@@ -97,7 +177,7 @@ class DepthEngine:
         self.u2net_session = None
         self.u2net_loaded_type = None
 
-    def load_u2net(self, model_type="u2netp"):
+    def load_u2net(self, model_type="u2netp", auto_download=False):
         """
         Lazily loads the specified U-2-Net model for sharp subject segmentation.
         """
@@ -110,9 +190,12 @@ class DepthEngine:
             
         path = U2NET_PATH if model_type == "u2net" else U2NETP_PATH
         if not os.path.exists(path):
-            success = download_u2net(model_type)
-            if not success:
-                raise RuntimeError(f"Failed to obtain the U-2-Net {model_type} subject segmentation model.")
+            if auto_download:
+                success = download_u2net(model_type)
+                if not success:
+                    raise RuntimeError(f"Failed to obtain the U-2-Net {model_type} subject segmentation model.")
+            else:
+                raise RuntimeError(f"U-2-Net {model_type} model file not found. Download the model before loading.")
                 
         import onnxruntime as ort
         print(f"Loading U-2-Net {model_type} subject segmentation session...")
@@ -211,5 +294,5 @@ class DepthEngine:
 
 if __name__ == "__main__":
     print("Testing depth and segmentation engine...")
-    engine = DepthEngine()
+    engine = DepthEngine(auto_download=True)
     print("Engine loaded successfully.")

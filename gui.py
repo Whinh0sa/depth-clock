@@ -1,5 +1,7 @@
 import os
+import copy
 import json
+import tempfile
 import threading
 import time
 import random
@@ -35,6 +37,9 @@ CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 RANDOM_WP_PATH = os.path.join(APP_DIR, "random_wallpaper.jpg")
 GALLERY_DIR = os.path.join(APP_DIR, "gallery")
 GALLERY_DEPTH_DIR = os.path.join(APP_DIR, "gallery_depth")
+WALLPAPER_DOWNLOAD_TIMEOUT = 20
+WALLPAPER_DOWNLOAD_CHUNK_SIZE = 65536
+PREVIEW_DEBOUNCE_MS = 30
 
 PREMIUM_COLORS = [
     "#FFFFFF", # White
@@ -137,6 +142,10 @@ class DepthClockGUI(ctk.CTk):
         self.renderer_process = None
         self.suggested_buttons = []
         self.gallery_buttons = []
+        self._preview_after_id = None
+        self._active_cancel_event = None
+        self._engine_init_in_progress = True
+        self.saved_config_data = {}
         
         # Fetch screen size
         self.screen_w = win32api.GetSystemMetrics(0)
@@ -186,44 +195,180 @@ class DepthClockGUI(ctk.CTk):
                     self.wallpaper_path = self.config_data["wallpaper_path"]
             except Exception as e:
                 print("Failed to load config:", e)
+        self.saved_config_data = copy.deepcopy(self.config_data)
 
     def save_config(self):
-        os.makedirs(APP_DIR, exist_ok=True)
-        with open(CONFIG_PATH, "w") as f:
-            json.dump(self.config_data, f, indent=4)
-            
-    def initialize_depth_engine(self):
-        self.set_status("Checking model status...")
-        if not os.path.exists(MODEL_PATH):
-            self.set_status("Downloading 3D Depth Model (approx 58MB)...")
-            download_model(self.update_download_progress)
-            
-        self.set_status("Loading 3D Engine...")
+        target_dir = os.path.dirname(CONFIG_PATH) or APP_DIR
+        os.makedirs(target_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix="config.", suffix=".tmp", dir=target_dir)
         try:
-            self.engine = DepthEngine()
-            self.set_status("Engine ready.")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.config_data, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, CONFIG_PATH)
+            self.saved_config_data = copy.deepcopy(self.config_data)
+            self.update_apply_button_state()
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+
+    def has_unsaved_changes(self):
+        return self.config_data != self.saved_config_data
+
+    def update_apply_button_state(self):
+        def _update():
+            if not hasattr(self, "apply_btn"):
+                return
+            if self.has_unsaved_changes():
+                self.apply_btn.configure(text="Apply Wallpaper *")
+            else:
+                self.apply_btn.configure(text="Apply Wallpaper")
+        self.run_on_ui_thread(_update)
+
+    def run_on_ui_thread(self, callback, *args, **kwargs):
+        if threading.current_thread() is threading.main_thread():
+            callback(*args, **kwargs)
+        else:
+            try:
+                self.after(0, lambda cb=callback, a=args, kw=kwargs: cb(*a, **kw))
+            except Exception:
+                pass
+
+    def show_retry_button(self):
+        def _show():
+            if hasattr(self, "cancel_btn"):
+                self.cancel_btn.pack_forget()
+            if hasattr(self, "retry_btn"):
+                self.retry_btn.configure(state="normal")
+                self.retry_btn.pack(side="right", padx=(6, 0))
+        self.run_on_ui_thread(_show)
+
+    def show_cancel_button(self):
+        def _show():
+            if hasattr(self, "retry_btn"):
+                self.retry_btn.pack_forget()
+            if hasattr(self, "cancel_btn"):
+                self.cancel_btn.configure(state="normal")
+                self.cancel_btn.pack(side="right", padx=(6, 0))
+        self.run_on_ui_thread(_show)
+
+    def hide_transfer_actions(self):
+        def _hide():
+            if hasattr(self, "retry_btn"):
+                self.retry_btn.pack_forget()
+            if hasattr(self, "cancel_btn"):
+                self.cancel_btn.pack_forget()
+        self.run_on_ui_thread(_hide)
+
+    def cancel_active_download(self):
+        cancel_event = self._active_cancel_event
+        if cancel_event is not None:
+            cancel_event.set()
+            if hasattr(self, "cancel_btn"):
+                self.cancel_btn.configure(state="disabled")
+            self.set_status("Canceling download...")
+
+    def retry_engine_init(self):
+        if self._engine_init_in_progress:
+            return
+        self._engine_init_in_progress = True
+        self.hide_transfer_actions()
+        self.enable_controls(False)
+        self.set_status("Retrying model initialization...")
+        threading.Thread(target=self.initialize_depth_engine, daemon=True).start()
+
+    def _on_engine_ready(self, engine):
+        self.engine = engine
+        self._engine_init_in_progress = False
+        self.hide_transfer_actions()
+        self.set_status("Engine ready.")
+        self.enable_controls(True)
+        if self.wallpaper_path and os.path.exists(self.wallpaper_path):
+            self.process_wallpaper(self.wallpaper_path)
+
+    def _on_engine_init_failed(self, message):
+        self._engine_init_in_progress = False
+        self.set_status(message)
+        self.show_retry_button()
+        self.enable_non_inference_controls()
+
+    def _on_download_cancelled(self, message):
+        self.hide_transfer_actions()
+        self.set_status(message)
+        if hasattr(self, "info_lbl"):
+            self.info_lbl.configure(text=message)
+        if self.engine is not None:
             self.enable_controls(True)
-            
-            if self.wallpaper_path and os.path.exists(self.wallpaper_path):
-                self.process_wallpaper(self.wallpaper_path)
+        else:
+            self.enable_non_inference_controls()
+            self.show_retry_button()
+
+    def initialize_depth_engine(self):
+        self.run_on_ui_thread(self.set_status, "Checking model status...")
+        if not os.path.exists(MODEL_PATH):
+            cancel_event = threading.Event()
+            self._active_cancel_event = cancel_event
+            self.run_on_ui_thread(self.show_cancel_button)
+            self.run_on_ui_thread(self.set_status, "Downloading 3D Depth Model (approx 58MB)...")
+            downloaded = download_model(self.update_download_progress, cancel_event=cancel_event)
+            if self._active_cancel_event is cancel_event:
+                self._active_cancel_event = None
+            self.run_on_ui_thread(self.hide_transfer_actions)
+
+            if cancel_event.is_set():
+                self.run_on_ui_thread(
+                    self._on_engine_init_failed,
+                    "Model download canceled. Click Retry to download again.",
+                )
+                return
+            if not downloaded:
+                self.run_on_ui_thread(
+                    self._on_engine_init_failed,
+                    "Failed to download 3D Depth Model. Check your connection and click Retry.",
+                )
+                return
+
+        self.run_on_ui_thread(self.set_status, "Loading 3D Engine...")
+        try:
+            engine = DepthEngine(auto_download=False)
+            self.run_on_ui_thread(self._on_engine_ready, engine)
         except Exception as e:
-            self.set_status(f"Error loading model: {e}")
+            err_msg = str(e)
+            self.run_on_ui_thread(self._on_engine_init_failed, f"Error loading model: {err_msg}")
             
     def update_download_progress(self, percent):
-        self.set_status(f"Downloading AI weights: {percent}%")
+        self.run_on_ui_thread(self.set_status, f"Downloading AI weights: {percent}%")
         
     def set_status(self, text):
-        self.status_label.configure(text=text)
+        self.run_on_ui_thread(lambda msg=text: self.status_label.configure(text=msg))
         
     def enable_controls(self, state):
-        val = "normal" if state else "disabled"
-        self.select_wp_btn.configure(state=val)
-        self.rand_wp_btn.configure(state=val)
-        self.import_pkg_btn.configure(state=val)
-        self.export_pkg_btn.configure(state=val)
-        self.auto_layout_btn.configure(state=val)
-        self.rand_style_btn.configure(state=val)
-        self.save_img_btn.configure(state=val)
+        def _apply():
+            val = "normal" if state else "disabled"
+            self.select_wp_btn.configure(state=val)
+            self.rand_wp_btn.configure(state=val)
+            self.import_pkg_btn.configure(state=val)
+            self.export_pkg_btn.configure(state=val)
+            self.auto_layout_btn.configure(state=val)
+            self.rand_style_btn.configure(state=val)
+            self.save_img_btn.configure(state=val)
+        self.run_on_ui_thread(_apply)
+
+    def enable_non_inference_controls(self):
+        def _apply():
+            self.select_wp_btn.configure(state="disabled")
+            self.rand_wp_btn.configure(state="disabled")
+            self.import_pkg_btn.configure(state="normal")
+            self.export_pkg_btn.configure(state="normal")
+            self.auto_layout_btn.configure(state="normal")
+            self.rand_style_btn.configure(state="normal")
+            self.save_img_btn.configure(state="normal")
+        self.run_on_ui_thread(_apply)
         
     def is_startup_enabled(self):
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -272,8 +417,39 @@ class DepthClockGUI(ctk.CTk):
         title_label = ctk.CTkLabel(left_panel, text="Depth Clock", font=("Segoe UI", 24, "bold"))
         title_label.pack(anchor="w", padx=15, pady=(15, 5))
         
-        self.status_label = ctk.CTkLabel(left_panel, text="Initializing...", font=("Segoe UI", 12, "italic"), text_color="gray")
-        self.status_label.pack(anchor="w", padx=15, pady=(0, 10))
+        status_frame = ctk.CTkFrame(left_panel, fg_color="transparent")
+        status_frame.pack(fill="x", padx=15, pady=(0, 10))
+
+        self.status_label = ctk.CTkLabel(
+            status_frame,
+            text="Initializing...",
+            font=("Segoe UI", 12, "italic"),
+            text_color="gray",
+            anchor="w",
+            justify="left",
+            wraplength=260,
+        )
+        self.status_label.pack(side="left", fill="x", expand=True)
+
+        self.retry_btn = ctk.CTkButton(
+            status_frame,
+            text="Retry",
+            width=65,
+            height=24,
+            font=("Segoe UI", 11, "bold"),
+            command=self.retry_engine_init,
+        )
+        self.cancel_btn = ctk.CTkButton(
+            status_frame,
+            text="Cancel",
+            width=65,
+            height=24,
+            fg_color="#c0392b",
+            hover_color="#962d22",
+            text_color="white",
+            font=("Segoe UI", 11, "bold"),
+            command=self.cancel_active_download,
+        )
         
         # Wallpaper Action Buttons
         wp_btn_frame = ctk.CTkFrame(left_panel, fg_color="transparent")
@@ -519,8 +695,8 @@ class DepthClockGUI(ctk.CTk):
         self.save_img_btn = ctk.CTkButton(action_btn_frame, text="Save Image", width=85, fg_color="transparent", border_width=1, text_color=("gray10", "#DCE4EE"), command=self.save_standalone_wallpaper, state="disabled")
         self.save_img_btn.pack(side="left", padx=(0, 6))
         
-        apply_btn = ctk.CTkButton(action_btn_frame, text="Apply Wallpaper", width=140, font=("Segoe UI", 13, "bold"), command=self.apply_to_desktop)
-        apply_btn.pack(side="right")
+        self.apply_btn = ctk.CTkButton(action_btn_frame, text="Apply Wallpaper", width=140, font=("Segoe UI", 13, "bold"), command=self.apply_to_desktop)
+        self.apply_btn.pack(side="right")
         
         self.info_lbl = ctk.CTkLabel(right_panel, text="Choose a wallpaper to generate the 3D effect preview.", font=("Segoe UI", 12), text_color="gray")
         self.info_lbl.pack(pady=(5, 0))
@@ -592,7 +768,7 @@ class DepthClockGUI(ctk.CTk):
         self.wallpaper_path = wp_path
         self.config_data["wallpaper_path"] = wp_path
         self.config_data["depth_map_path"] = depth_path
-        self.save_config()
+        self.update_apply_button_state()
         
         try:
             wp_raw = Image.open(wp_path).convert("RGBA")
@@ -628,8 +804,8 @@ class DepthClockGUI(ctk.CTk):
         self.pos_x_slider.set(rx)
         self.pos_y_slider.set(ry)
         
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def choose_wallpaper(self):
         file_path = filedialog.askopenfilename(
@@ -639,37 +815,109 @@ class DepthClockGUI(ctk.CTk):
         if file_path:
             self.wallpaper_path = file_path
             self.config_data["wallpaper_path"] = file_path
-            self.save_config()
+            self.update_apply_button_state()
             self.process_wallpaper(file_path)
+
+    def _on_random_wallpaper_downloaded(self, wp_path):
+        self.hide_transfer_actions()
+        self.wallpaper_path = wp_path
+        self.config_data["wallpaper_path"] = wp_path
+        self.update_apply_button_state()
+        self.process_wallpaper(wp_path)
+
+    def _on_random_wallpaper_error(self, err_msg):
+        self.hide_transfer_actions()
+        self.info_lbl.configure(text=f"Download Error: {err_msg}")
+        self.set_status("Failed to fetch wallpaper.")
+        if self.engine is not None:
+            self.enable_controls(True)
+        else:
+            self.enable_non_inference_controls()
             
     def fetch_random_wallpaper(self):
         source_selection = self.wp_source_dropdown.get()
-        self.set_status(f"Fetching online wallpaper...")
+        cancel_event = threading.Event()
+        self._active_cancel_event = cancel_event
+        self.set_status("Fetching online wallpaper...")
         self.enable_controls(False)
+        self.show_cancel_button()
         self.info_lbl.configure(text=f"Downloading high resolution photo ({source_selection})...")
         
         def run_fetch():
+            tmp_path = None
             try:
                 url = get_wallpaper_url(source_selection, self.screen_w, self.screen_h)
                 
                 headers = {'User-Agent': 'Mozilla/5.0'}
                 req = urllib.request.Request(url, headers=headers)
-                
-                with urllib.request.urlopen(req) as response:
-                    with open(RANDOM_WP_PATH, 'wb') as out_file:
-                        out_file.write(response.read())
-                        
-                self.wallpaper_path = RANDOM_WP_PATH
-                self.config_data["wallpaper_path"] = RANDOM_WP_PATH
-                self.save_config()
-                
-                self.process_wallpaper(RANDOM_WP_PATH)
+                os.makedirs(APP_DIR, exist_ok=True)
+
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix="random_wallpaper.",
+                    suffix=".tmp",
+                    dir=APP_DIR,
+                )
+                with os.fdopen(fd, "wb") as out_file:
+                    with urllib.request.urlopen(req, timeout=WALLPAPER_DOWNLOAD_TIMEOUT) as response:
+                        total_size = 0
+                        if getattr(response, "headers", None) is not None:
+                            content_length = response.headers.get("Content-Length")
+                            try:
+                                total_size = int(content_length) if content_length else 0
+                            except (TypeError, ValueError):
+                                total_size = 0
+
+                        read_so_far = 0
+                        while True:
+                            if cancel_event.is_set():
+                                break
+                            chunk = response.read(WALLPAPER_DOWNLOAD_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            out_file.write(chunk)
+                            read_so_far += len(chunk)
+                            if total_size > 0:
+                                percent = min(100, int(read_so_far * 100 / total_size))
+                                self.run_on_ui_thread(
+                                    self.set_status,
+                                    f"Downloading wallpaper: {percent}%",
+                                )
+
+                    out_file.flush()
+                    os.fsync(out_file.fileno())
+
+                if cancel_event.is_set():
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                    tmp_path = None
+                    if self._active_cancel_event is cancel_event:
+                        self._active_cancel_event = None
+                    self.run_on_ui_thread(self._on_download_cancelled, "Wallpaper download canceled.")
+                    return
+
+                os.replace(tmp_path, RANDOM_WP_PATH)
+                tmp_path = None
+                if self._active_cancel_event is cancel_event:
+                    self._active_cancel_event = None
+                self.run_on_ui_thread(self._on_random_wallpaper_downloaded, RANDOM_WP_PATH)
             except Exception as e:
-                self.after(0, lambda: self.info_lbl.configure(text=f"Download Error: {e}"))
-                self.after(0, lambda: self.set_status("Failed to fetch wallpaper."))
-                self.after(0, lambda: self.enable_controls(True))
+                err_msg = str(e)
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                if self._active_cancel_event is cancel_event:
+                    self._active_cancel_event = None
+                if cancel_event.is_set():
+                    self.run_on_ui_thread(self._on_download_cancelled, "Wallpaper download canceled.")
+                else:
+                    self.run_on_ui_thread(self._on_random_wallpaper_error, err_msg)
                 
-        threading.Thread(run_fetch, daemon=True).start()
+        threading.Thread(target=run_fetch, daemon=True).start()
         
     def apply_auto_layout(self):
         """
@@ -703,7 +951,7 @@ class DepthClockGUI(ctk.CTk):
             self.config_data["font_size"] = opt["font_size"]
             self.config_data["blur_radius"] = opt["blur_radius"]
             self.config_data["transition_width"] = opt["transition_width"]
-            self.save_config()
+            self.update_apply_button_state()
             
             # Update GUI controls
             self.threshold_slider.set(opt["threshold"])
@@ -767,10 +1015,32 @@ class DepthClockGUI(ctk.CTk):
         self.transition_val_lbl.configure(text=f"Width: {trans}px")
         self.config_data["transition_width"] = trans
         
-        self.save_config()
+        self.update_apply_button_state()
         self.update_preview()
+
+    def _on_processing_success(self, full_depth_path, raw_wp_image, raw_depth_image, extracted_colors):
+        self.config_data["depth_map_path"] = full_depth_path
+        self.raw_wp_image = raw_wp_image
+        self.raw_depth_image = raw_depth_image
+        self.extracted_colors = extracted_colors
+        self.update_apply_button_state()
+        self.on_processing_complete()
+
+    def _on_process_wallpaper_error(self, err_msg):
+        self.hide_transfer_actions()
+        self.info_lbl.configure(text=f"Error: {err_msg}")
+        self.set_status("Failed to generate cutout mask.")
+        if self.engine is not None:
+            self.enable_controls(True)
+        else:
+            self.enable_non_inference_controls()
         
     def process_wallpaper(self, img_path):
+        if self.engine is None:
+            self.set_status("3D engine not ready. Click Retry to load model.")
+            self.show_retry_button()
+            return
+
         cutout_mode = self.config_data.get("cutout_mode", "Gradient Depth (MiDaS)")
         self.set_status(f"Analyzing {cutout_mode}...")
         self.info_lbl.configure(text=f"Processing AI mask for {cutout_mode}...")
@@ -783,21 +1053,36 @@ class DepthClockGUI(ctk.CTk):
                     model_name = "U-2-Net (176MB)" if model_type == "u2net" else "U-2-Netp (4.7MB)"
                     u2net_path = os.path.join(APP_DIR, "u2net.onnx" if model_type == "u2net" else "u2netp.onnx")
                     if not os.path.exists(u2net_path):
-                        self.after(0, lambda: self.set_status(f"Downloading {model_name}..."))
+                        cancel_event = threading.Event()
+                        self._active_cancel_event = cancel_event
+                        self.run_on_ui_thread(self.show_cancel_button)
+                        self.run_on_ui_thread(self.set_status, f"Downloading {model_name}...")
                         from depth_engine import download_u2net
-                        download_u2net(model_type, self.update_download_progress)
+                        downloaded = download_u2net(
+                            model_type,
+                            self.update_download_progress,
+                            cancel_event=cancel_event,
+                        )
+                        if self._active_cancel_event is cancel_event:
+                            self._active_cancel_event = None
+                        self.run_on_ui_thread(self.hide_transfer_actions)
+                        if cancel_event.is_set():
+                            self.run_on_ui_thread(
+                                self._on_download_cancelled,
+                                f"{model_name} download canceled.",
+                            )
+                            return
+                        if not downloaded:
+                            raise RuntimeError(f"Failed to download {model_name} model.")
                         
-                    self.after(0, lambda: self.set_status(f"Running {model_name} subject detection..."))
+                    self.run_on_ui_thread(self.set_status, f"Running {model_name} subject detection...")
                     mask_data = self.engine.compute_subject_mask(img_path, model_type)
                 else:
-                    self.after(0, lambda: self.set_status("Running MiDaS depth engine..."))
+                    self.run_on_ui_thread(self.set_status, "Running MiDaS depth engine...")
                     mask_data = self.engine.compute_depth(img_path)
                     
                 full_depth_path = os.path.join(APP_DIR, "wallpaper_depth.png")
                 Image.fromarray(mask_data).save(full_depth_path)
-                
-                self.config_data["depth_map_path"] = full_depth_path
-                self.save_config()
                 
                 # Copy wallpaper and depth to local gallery folder for historical caching
                 h = get_file_hash(img_path)
@@ -811,16 +1096,21 @@ class DepthClockGUI(ctk.CTk):
                 wp_raw = Image.open(img_path).convert("RGBA")
                 mask_raw = Image.fromarray(mask_data).convert("L")
                 
-                self.raw_wp_image = resize_to_fill(wp_raw, self.preview_canvas_w, self.preview_canvas_h)
-                self.raw_depth_image = resize_to_fill(mask_raw, self.preview_canvas_w, self.preview_canvas_h)
+                raw_wp_image = resize_to_fill(wp_raw, self.preview_canvas_w, self.preview_canvas_h)
+                raw_depth_image = resize_to_fill(mask_raw, self.preview_canvas_w, self.preview_canvas_h)
                 
-                self.extracted_colors = get_dominant_colors(img_path, num_colors=5)
+                extracted_colors = get_dominant_colors(img_path, num_colors=5)
                 
-                self.after(0, self.on_processing_complete)
+                self.run_on_ui_thread(
+                    self._on_processing_success,
+                    full_depth_path,
+                    raw_wp_image,
+                    raw_depth_image,
+                    extracted_colors,
+                )
             except Exception as e:
-                self.after(0, lambda: self.info_lbl.configure(text=f"Error: {e}"))
-                self.after(0, lambda: self.set_status("Failed to generate cutout mask."))
-                self.after(0, lambda: self.enable_controls(True))
+                err_msg = str(e)
+                self.run_on_ui_thread(self._on_process_wallpaper_error, err_msg)
                 
         threading.Thread(target=run_inference, daemon=True).start()
         
@@ -863,7 +1153,27 @@ class DepthClockGUI(ctk.CTk):
             btn.pack(side="left", padx=3)
             self.suggested_buttons.append(btn)
             
+    def schedule_preview_update(self):
+        if self._preview_after_id is not None:
+            try:
+                self.after_cancel(self._preview_after_id)
+            except Exception:
+                pass
+            self._preview_after_id = None
+        self._preview_after_id = self.after(PREVIEW_DEBOUNCE_MS, self._run_debounced_preview)
+
+    def _run_debounced_preview(self):
+        self._preview_after_id = None
+        self.update_preview()
+
     def update_preview(self):
+        if self._preview_after_id is not None:
+            try:
+                self.after_cancel(self._preview_after_id)
+            except Exception:
+                pass
+            self._preview_after_id = None
+
         if self.raw_wp_image is None or self.raw_depth_image is None:
             return
             
@@ -932,98 +1242,97 @@ class DepthClockGUI(ctk.CTk):
     def on_threshold_changed(self, value):
         self.config_data["threshold"] = int(value)
         self.threshold_val_lbl.configure(text=f"Value: {int(value)}")
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_blur_changed(self, value):
         self.config_data["blur_radius"] = int(value)
         self.blur_val_lbl.configure(text=f"Radius: {int(value)}px")
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_transition_changed(self, value):
         self.config_data["transition_width"] = int(value)
         self.transition_val_lbl.configure(text=f"Width: {int(value)}px")
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_font_changed(self, value):
         self.config_data["font_family"] = value
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_size_changed(self, value):
         self.config_data["font_size"] = int(value)
         self.font_size_val_lbl.configure(text=f"{int(value)} px")
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_color_selected(self, color):
         self.config_data["color"] = color
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_format_changed(self):
         self.config_data["format_24h"] = self.format_switch.get()
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_date_changed(self):
         self.config_data["show_date"] = self.date_switch.get()
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_sync_lockscreen_changed(self):
         self.config_data["sync_lockscreen"] = self.sync_lockscreen_switch.get()
-        self.save_config()
+        self.update_apply_button_state()
         
     def on_startup_changed(self):
         self.set_startup(self.startup_switch.get())
         
     def on_auto_color_changed(self):
         self.config_data["auto_color"] = self.auto_color_switch.get()
-        self.save_config()
         if self.config_data["auto_color"] and hasattr(self, 'extracted_colors') and self.extracted_colors:
             self.config_data["color"] = self.extracted_colors[0]
-            self.save_config()
-            self.update_preview()
+            self.schedule_preview_update()
+        self.update_apply_button_state()
             
     def on_wp_source_changed(self, choice):
         self.config_data["random_wp_source"] = choice
-        self.save_config()
+        self.update_apply_button_state()
 
     def on_auto_change_toggled(self):
         self.config_data["auto_change_enabled"] = bool(self.auto_change_switch.get())
-        self.save_config()
+        self.update_apply_button_state()
 
     def on_interval_changed(self, choice):
         self.config_data["auto_change_interval"] = choice
-        self.save_config()
+        self.update_apply_button_state()
 
     def on_change_mode_changed(self, choice):
         self.config_data["change_mode"] = choice
-        self.save_config()
+        self.update_apply_button_state()
             
     def on_cutout_mode_changed(self, value):
         self.config_data["cutout_mode"] = value
-        self.save_config()
+        self.update_apply_button_state()
         if self.wallpaper_path and os.path.exists(self.wallpaper_path):
             self.process_wallpaper(self.wallpaper_path)
         
     def on_pos_x_changed(self, value):
         self.config_data["pos_x_ratio"] = float(value)
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_pos_y_changed(self, value):
         self.config_data["pos_y_ratio"] = float(value)
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def on_date_y_offset_changed(self, value):
         self.config_data["date_y_offset_ratio"] = float(value)
-        self.save_config()
-        self.update_preview()
+        self.update_apply_button_state()
+        self.schedule_preview_update()
         
     def export_depthpkg(self):
         if not self.wallpaper_path or not os.path.exists(self.wallpaper_path):
@@ -1090,7 +1399,7 @@ class DepthClockGUI(ctk.CTk):
             imported_config["depth_map_path"] = target_depth_map
             
             self.config_data.update(imported_config)
-            self.save_config()
+            self.update_apply_button_state()
             
             self.wallpaper_path = target_wallpaper
             

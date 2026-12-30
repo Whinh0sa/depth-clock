@@ -1,5 +1,6 @@
 import os
 import json
+import queue
 import threading
 import time
 import random
@@ -137,6 +138,12 @@ class DepthClockGUI(ctk.CTk):
         self.renderer_process = None
         self.suggested_buttons = []
         self.gallery_buttons = []
+        self.download_cancel_event = threading.Event()
+        self._download_lock = threading.Lock()
+        self._download_in_progress = False
+        self._progress_indeterminate = False
+        self._retry_action = None
+        self._ui_queue = queue.Queue()
         
         # Fetch screen size
         self.screen_w = win32api.GetSystemMetrics(0)
@@ -173,9 +180,10 @@ class DepthClockGUI(ctk.CTk):
         
         self.load_saved_config()
         self.create_widgets()
+        self.after(20, self._poll_ui_queue)
         
         # Start engine loading thread
-        threading.Thread(target=self.initialize_depth_engine, daemon=True).start()
+        self.start_engine_initialization()
         
     def load_saved_config(self):
         if os.path.exists(CONFIG_PATH):
@@ -192,38 +200,189 @@ class DepthClockGUI(ctk.CTk):
         with open(CONFIG_PATH, "w") as f:
             json.dump(self.config_data, f, indent=4)
             
-    def initialize_depth_engine(self):
-        self.set_status("Checking model status...")
-        if not os.path.exists(MODEL_PATH):
-            self.set_status("Downloading 3D Depth Model (approx 58MB)...")
-            download_model(self.update_download_progress)
-            
-        self.set_status("Loading 3D Engine...")
+    def _drain_ui_queue(self):
         try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        while True:
+            try:
+                func = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if self.winfo_exists():
+                    func()
+            except tk.TclError:
+                pass
+
+    def _poll_ui_queue(self):
+        self._drain_ui_queue()
+        try:
+            if self.winfo_exists():
+                self.after(20, self._poll_ui_queue)
+        except tk.TclError:
+            pass
+
+    def _schedule_ui(self, func):
+        self._ui_queue.put(func)
+        if threading.current_thread() is threading.main_thread():
+            try:
+                self.after(0, self._drain_ui_queue)
+            except tk.TclError:
+                pass
+
+    def _stop_indeterminate_progress(self):
+        if self._progress_indeterminate:
+            try:
+                self.download_progress_bar.stop()
+            except Exception:
+                pass
+            self._progress_indeterminate = False
+
+    def _show_download_progress(self):
+        def _apply():
+            self._stop_indeterminate_progress()
+            self.download_progress_bar.configure(mode="determinate")
+            self.download_progress_bar.set(0)
+            self.retry_download_btn.pack_forget()
+            self.download_progress_bar.pack(fill="x", pady=(0, 6))
+            self.download_btn_frame.pack(fill="x")
+            self.cancel_download_btn.configure(state="normal", text="Cancel")
+            self.cancel_download_btn.pack(side="left")
+            if not self.download_controls_frame.winfo_ismapped():
+                self.download_controls_frame.pack(fill="x", padx=15, pady=(0, 10), after=self.status_label)
+        self._schedule_ui(_apply)
+
+    def _show_download_retry(self):
+        def _apply():
+            self._stop_indeterminate_progress()
+            self.download_progress_bar.pack_forget()
+            self.cancel_download_btn.pack_forget()
+            self.download_btn_frame.pack(fill="x")
+            self.retry_download_btn.configure(state="normal")
+            self.retry_download_btn.pack(side="left")
+            if not self.download_controls_frame.winfo_ismapped():
+                self.download_controls_frame.pack(fill="x", padx=15, pady=(0, 10), after=self.status_label)
+        self._schedule_ui(_apply)
+
+    def _hide_download_controls(self):
+        def _apply():
+            self._stop_indeterminate_progress()
+            self.download_progress_bar.pack_forget()
+            self.cancel_download_btn.pack_forget()
+            self.retry_download_btn.pack_forget()
+            self.download_btn_frame.pack_forget()
+            self.download_controls_frame.pack_forget()
+        self._schedule_ui(_apply)
+
+    def start_engine_initialization(self):
+        with self._download_lock:
+            if self._download_in_progress:
+                return False
+            self._download_in_progress = True
+            self.download_cancel_event.clear()
+        self._retry_action = None
+        self._hide_download_controls()
+        threading.Thread(target=self.initialize_depth_engine, daemon=True).start()
+        return True
+
+    def cancel_download(self):
+        self.download_cancel_event.set()
+        self.set_status("Cancelling download...")
+        self._schedule_ui(lambda: self.cancel_download_btn.configure(state="disabled", text="Cancelling..."))
+
+    def retry_download(self):
+        action = self._retry_action
+        if action is None or action == "init" or self.engine is None:
+            self.start_engine_initialization()
+        elif isinstance(action, tuple) and action[0] == "process_wallpaper":
+            img_path = action[1]
+            if img_path and os.path.exists(img_path):
+                self._hide_download_controls()
+                self.process_wallpaper(img_path)
+
+    def initialize_depth_engine(self):
+        saved_wp_to_process = None
+        try:
+            self.set_status("Checking model status...")
+            if not os.path.exists(MODEL_PATH):
+                self.download_cancel_event.clear()
+                self._show_download_progress()
+                self.set_status("Downloading 3D Depth Model (approx 58MB)...")
+                success = download_model(
+                    self.update_download_progress,
+                    cancel_event=self.download_cancel_event,
+                )
+                if not success:
+                    self._retry_action = "init"
+                    if self.download_cancel_event.is_set():
+                        self.set_status("Model download cancelled. Click Retry to try again.")
+                    else:
+                        self.set_status("Model download failed. Check your connection and click Retry.")
+                    self._show_download_retry()
+                    return
+                self._hide_download_controls()
+
+            self.set_status("Loading 3D Engine...")
             self.engine = DepthEngine()
+            self._retry_action = None
+            self._hide_download_controls()
             self.set_status("Engine ready.")
             self.enable_controls(True)
-            
+
             if self.wallpaper_path and os.path.exists(self.wallpaper_path):
-                self.process_wallpaper(self.wallpaper_path)
+                saved_wp_to_process = self.wallpaper_path
         except Exception as e:
-            self.set_status(f"Error loading model: {e}")
+            err_msg = str(e)
+            self._retry_action = "init"
+            self.set_status(f"Error loading model: {err_msg}")
+            self._show_download_retry()
+        finally:
+            with self._download_lock:
+                self._download_in_progress = False
+
+        if saved_wp_to_process:
+            self._schedule_ui(lambda p=saved_wp_to_process: self.process_wallpaper(p))
             
-    def update_download_progress(self, percent):
-        self.set_status(f"Downloading AI weights: {percent}%")
+    def update_download_progress(self, downloaded_bytes, total_bytes=0):
+        def _apply(dl=downloaded_bytes, total=total_bytes):
+            downloaded_mb = dl / (1024 * 1024)
+            if total and total > 0:
+                total_mb = total / (1024 * 1024)
+                fraction = max(0.0, min(1.0, dl / total))
+                percent = int(fraction * 100)
+                self._stop_indeterminate_progress()
+                self.download_progress_bar.configure(mode="determinate")
+                self.download_progress_bar.set(fraction)
+                self.status_label.configure(
+                    text=f"Downloading AI weights: {percent}% ({downloaded_mb:.1f} / {total_mb:.1f} MB)"
+                )
+            else:
+                if not self._progress_indeterminate:
+                    self.download_progress_bar.configure(mode="indeterminate")
+                    self.download_progress_bar.start()
+                    self._progress_indeterminate = True
+                self.status_label.configure(
+                    text=f"Downloading AI weights: {downloaded_mb:.1f} MB"
+                )
+        self._schedule_ui(_apply)
         
     def set_status(self, text):
-        self.status_label.configure(text=text)
+        self._schedule_ui(lambda t=text: self.status_label.configure(text=t))
         
     def enable_controls(self, state):
-        val = "normal" if state else "disabled"
-        self.select_wp_btn.configure(state=val)
-        self.rand_wp_btn.configure(state=val)
-        self.import_pkg_btn.configure(state=val)
-        self.export_pkg_btn.configure(state=val)
-        self.auto_layout_btn.configure(state=val)
-        self.rand_style_btn.configure(state=val)
-        self.save_img_btn.configure(state=val)
+        def _apply(s=state):
+            val = "normal" if s else "disabled"
+            self.select_wp_btn.configure(state=val)
+            self.rand_wp_btn.configure(state=val)
+            self.import_pkg_btn.configure(state=val)
+            self.export_pkg_btn.configure(state=val)
+            self.auto_layout_btn.configure(state=val)
+            self.rand_style_btn.configure(state=val)
+            self.save_img_btn.configure(state=val)
+        self._schedule_ui(_apply)
         
     def is_startup_enabled(self):
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -272,8 +431,35 @@ class DepthClockGUI(ctk.CTk):
         title_label = ctk.CTkLabel(left_panel, text="Depth Clock", font=("Segoe UI", 24, "bold"))
         title_label.pack(anchor="w", padx=15, pady=(15, 5))
         
-        self.status_label = ctk.CTkLabel(left_panel, text="Initializing...", font=("Segoe UI", 12, "italic"), text_color="gray")
+        self.status_label = ctk.CTkLabel(
+            left_panel,
+            text="Initializing...",
+            font=("Segoe UI", 12, "italic"),
+            text_color="gray",
+            wraplength=380,
+            justify="left",
+        )
         self.status_label.pack(anchor="w", padx=15, pady=(0, 10))
+
+        # Download progress and cancel/retry controls (hidden when idle)
+        self.download_controls_frame = ctk.CTkFrame(left_panel, fg_color="transparent")
+        self.download_progress_bar = ctk.CTkProgressBar(self.download_controls_frame)
+        self.download_progress_bar.set(0)
+        self.download_btn_frame = ctk.CTkFrame(self.download_controls_frame, fg_color="transparent")
+        self.cancel_download_btn = ctk.CTkButton(
+            self.download_btn_frame,
+            text="Cancel",
+            width=110,
+            fg_color="#c0392b",
+            hover_color="#96281b",
+            command=self.cancel_download,
+        )
+        self.retry_download_btn = ctk.CTkButton(
+            self.download_btn_frame,
+            text="Retry",
+            width=110,
+            command=self.retry_download,
+        )
         
         # Wallpaper Action Buttons
         wp_btn_frame = ctk.CTkFrame(left_panel, fg_color="transparent")
@@ -665,9 +851,10 @@ class DepthClockGUI(ctk.CTk):
                 
                 self.process_wallpaper(RANDOM_WP_PATH)
             except Exception as e:
-                self.after(0, lambda: self.info_lbl.configure(text=f"Download Error: {e}"))
-                self.after(0, lambda: self.set_status("Failed to fetch wallpaper."))
-                self.after(0, lambda: self.enable_controls(True))
+                err_msg = str(e)
+                self._schedule_ui(lambda msg=err_msg: self.info_lbl.configure(text=f"Download Error: {msg}"))
+                self.set_status("Failed to fetch wallpaper.")
+                self.enable_controls(True)
                 
         threading.Thread(run_fetch, daemon=True).start()
         
@@ -771,9 +958,17 @@ class DepthClockGUI(ctk.CTk):
         self.update_preview()
         
     def process_wallpaper(self, img_path):
+        with self._download_lock:
+            if self._download_in_progress:
+                return
+            self._download_in_progress = True
+            self.download_cancel_event.clear()
+
         cutout_mode = self.config_data.get("cutout_mode", "Gradient Depth (MiDaS)")
+        self._retry_action = None
+        self._hide_download_controls()
         self.set_status(f"Analyzing {cutout_mode}...")
-        self.info_lbl.configure(text=f"Processing AI mask for {cutout_mode}...")
+        self._schedule_ui(lambda mode=cutout_mode: self.info_lbl.configure(text=f"Processing AI mask for {mode}..."))
         self.enable_controls(False)
         
         def run_inference():
@@ -783,14 +978,39 @@ class DepthClockGUI(ctk.CTk):
                     model_name = "U-2-Net (176MB)" if model_type == "u2net" else "U-2-Netp (4.7MB)"
                     u2net_path = os.path.join(APP_DIR, "u2net.onnx" if model_type == "u2net" else "u2netp.onnx")
                     if not os.path.exists(u2net_path):
-                        self.after(0, lambda: self.set_status(f"Downloading {model_name}..."))
+                        self._show_download_progress()
+                        self.set_status(f"Downloading {model_name}...")
                         from depth_engine import download_u2net
-                        download_u2net(model_type, self.update_download_progress)
+                        success = download_u2net(
+                            model_type,
+                            self.update_download_progress,
+                            cancel_event=self.download_cancel_event,
+                        )
+                        if not success:
+                            self._retry_action = ("process_wallpaper", img_path)
+                            if self.download_cancel_event.is_set():
+                                self.set_status(f"{model_name} download cancelled.")
+                                self._schedule_ui(
+                                    lambda mn=model_name: self.info_lbl.configure(
+                                        text=f"{mn} download cancelled. Click Retry or switch cutout mode."
+                                    )
+                                )
+                            else:
+                                self.set_status(f"Failed to download {model_name}.")
+                                self._schedule_ui(
+                                    lambda mn=model_name: self.info_lbl.configure(
+                                        text=f"Failed to download {mn}. Check your connection and click Retry."
+                                    )
+                                )
+                            self._show_download_retry()
+                            self.enable_controls(True)
+                            return
+                        self._hide_download_controls()
                         
-                    self.after(0, lambda: self.set_status(f"Running {model_name} subject detection..."))
+                    self.set_status(f"Running {model_name} subject detection...")
                     mask_data = self.engine.compute_subject_mask(img_path, model_type)
                 else:
-                    self.after(0, lambda: self.set_status("Running MiDaS depth engine..."))
+                    self.set_status("Running MiDaS depth engine...")
                     mask_data = self.engine.compute_depth(img_path)
                     
                 full_depth_path = os.path.join(APP_DIR, "wallpaper_depth.png")
@@ -816,11 +1036,16 @@ class DepthClockGUI(ctk.CTk):
                 
                 self.extracted_colors = get_dominant_colors(img_path, num_colors=5)
                 
-                self.after(0, self.on_processing_complete)
+                self._schedule_ui(self.on_processing_complete)
             except Exception as e:
-                self.after(0, lambda: self.info_lbl.configure(text=f"Error: {e}"))
-                self.after(0, lambda: self.set_status("Failed to generate cutout mask."))
-                self.after(0, lambda: self.enable_controls(True))
+                err_msg = str(e)
+                self._hide_download_controls()
+                self._schedule_ui(lambda msg=err_msg: self.info_lbl.configure(text=f"Error: {msg}"))
+                self.set_status("Failed to generate cutout mask.")
+                self.enable_controls(True)
+            finally:
+                with self._download_lock:
+                    self._download_in_progress = False
                 
         threading.Thread(target=run_inference, daemon=True).start()
         

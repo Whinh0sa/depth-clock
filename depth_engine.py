@@ -30,8 +30,25 @@ def verify_file_hash(filepath, expected_hash):
             hasher.update(chunk)
     return hasher.hexdigest() == expected_hash
 
-def download_model_file(url, target_path, name, expected_hash, progress_callback=None):
+class _DownloadCancelled(Exception):
+    pass
+
+DOWNLOAD_CHUNK_SIZE = 64 * 1024  # 64 KiB
+
+def download_model_file(
+    url,
+    target_path,
+    name,
+    expected_hash,
+    progress_callback=None,
+    cancel_event=None,
+    timeout=30,
+):
     ensure_app_dir()
+    target_dir = os.path.dirname(target_path)
+    if target_dir:
+        os.makedirs(target_dir, exist_ok=True)
+
     if os.path.exists(target_path):
         if verify_file_hash(target_path, expected_hash):
             return True
@@ -42,42 +59,103 @@ def download_model_file(url, target_path, name, expected_hash, progress_callback
             except Exception as e:
                 print(f"Failed to remove corrupted {name} model: {e}")
                 return False
-            
+
+    if cancel_event is not None and cancel_event.is_set():
+        print(f"Download cancelled for {name}.")
+        return False
+
+    part_path = target_path + ".part"
     print(f"Downloading {name} ONNX model...")
     try:
-        def report(block_num, block_size, total_size):
-            read_so_far = block_num * block_size
-            if total_size > 0:
-                percent = min(100, int(read_so_far * 100 / total_size))
-                if progress_callback:
-                    progress_callback(percent)
-                else:
-                    print(f"Download progress: {percent}%", end="\r")
-            
-        urllib.request.urlretrieve(url, target_path, reporthook=report)
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            content_length = response.headers.get("Content-Length") if response.headers else None
+            try:
+                total_size = int(content_length) if content_length is not None else 0
+            except (ValueError, TypeError):
+                total_size = 0
+            if total_size < 0:
+                total_size = 0
+
+            downloaded = 0
+            if progress_callback:
+                progress_callback(0, total_size)
+
+            with open(part_path, "wb") as out_file:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _DownloadCancelled(f"Download cancelled for {name}.")
+                    chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _DownloadCancelled(f"Download cancelled for {name}.")
+                    out_file.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_callback:
+                        progress_callback(downloaded, total_size)
+                    elif total_size > 0:
+                        percent = min(100, int(downloaded * 100 / total_size))
+                        print(f"Download progress: {percent}%", end="\r")
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise _DownloadCancelled(f"Download cancelled for {name}.")
+
         print(f"\nDownload complete for {name}.")
 
-        if not verify_file_hash(target_path, expected_hash):
+        if not verify_file_hash(part_path, expected_hash):
             raise ValueError(f"Downloaded file for {name} failed integrity check.")
 
+        os.replace(part_path, target_path)
         return True
+    except _DownloadCancelled as e:
+        print(f"\n{e}")
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        return False
     except Exception as e:
         print(f"\nError downloading {name} model: {e}")
-        if os.path.exists(target_path):
+        if os.path.exists(part_path):
             try:
-                os.remove(target_path)
-            except:
+                os.remove(part_path)
+            except OSError:
                 pass
         return False
 
-def download_model(progress_callback=None):
-    return download_model_file(MODEL_URL, MODEL_PATH, "MiDaS Depth", MODEL_HASH, progress_callback)
+def download_model(progress_callback=None, cancel_event=None, timeout=30):
+    return download_model_file(
+        MODEL_URL,
+        MODEL_PATH,
+        "MiDaS Depth",
+        MODEL_HASH,
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+        timeout=timeout,
+    )
 
-def download_u2net(model_type="u2netp", progress_callback=None):
+def download_u2net(model_type="u2netp", progress_callback=None, cancel_event=None, timeout=30):
     if model_type == "u2net":
-        return download_model_file(U2NET_URL, U2NET_PATH, "U-2-Net (176MB)", U2NET_HASH, progress_callback)
+        return download_model_file(
+            U2NET_URL,
+            U2NET_PATH,
+            "U-2-Net (176MB)",
+            U2NET_HASH,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+            timeout=timeout,
+        )
     else:
-        return download_model_file(U2NETP_URL, U2NETP_PATH, "U-2-Netp (4.7MB)", U2NETP_HASH, progress_callback)
+        return download_model_file(
+            U2NETP_URL,
+            U2NETP_PATH,
+            "U-2-Netp (4.7MB)",
+            U2NETP_HASH,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+            timeout=timeout,
+        )
 
 class DepthEngine:
     def __init__(self):
